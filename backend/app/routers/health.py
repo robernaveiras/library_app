@@ -35,53 +35,6 @@ def health_check() -> dict[str, str]:
     return {"status": "ok"}
 
 
-@router.get("/config/test-strata")
-async def test_strata_connection() -> dict[str, object]:
-    """Quick connectivity check against Strata's OpenAI-compatible /models endpoint."""
-    base_url = settings.strata_base_url.strip().rstrip("/")
-    api_key = settings.strata_api_key.strip()
-    if not base_url or not api_key:
-        return {
-            "ok": False,
-            "error": "STRATA_BASE_URL o STRATA_API_KEY no están configurados en .env.",
-        }
-
-    url = f"{base_url}/models"
-    try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(10.0)) as client:
-            resp = await client.get(url, headers={"Authorization": f"Bearer {api_key}"})
-    except httpx.HTTPError as exc:
-        return {
-            "ok": False,
-            "base_url": base_url,
-            "configured_model": settings.strata_model,
-            "error": f"{type(exc).__name__}: {exc}".strip(": "),
-        }
-
-    if resp.status_code >= 400:
-        return {
-            "ok": False,
-            "base_url": base_url,
-            "configured_model": settings.strata_model,
-            "status_code": resp.status_code,
-            "error": resp.text[:300],
-        }
-
-    try:
-        data = resp.json()
-        models = [m.get("id") for m in (data.get("data") or []) if isinstance(m, dict) and m.get("id")]
-    except Exception:
-        models = []
-
-    return {
-        "ok": True,
-        "base_url": base_url,
-        "configured_model": settings.strata_model,
-        "model_found": settings.strata_model in models if models else None,
-        "available_models": models,
-    }
-
-
 @router.get("/config/models", response_model=ProviderModelsResponse)
 async def list_provider_models(
     provider: str = Query(..., pattern="^(gemini|strata)$"),

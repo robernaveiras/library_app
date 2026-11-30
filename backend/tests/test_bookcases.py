@@ -34,6 +34,22 @@ def test_health_and_config_status(tmp_path):
     assert {p["id"] for p in body["providers"]} == {"gemini", "strata"}
 
 
+    # Verify CORS blocks arbitrary third-party origins and never sends allow-credentials
+    evil_cors = client.options(
+        "/api/bookcases",
+        headers={"Origin": "https://evil.example", "Access-Control-Request-Method": "DELETE"},
+    )
+    assert evil_cors.headers.get("access-control-allow-origin") is None
+    assert evil_cors.headers.get("access-control-allow-credentials") is None
+
+    dev_cors = client.options(
+        "/api/bookcases",
+        headers={"Origin": "http://localhost:5173", "Access-Control-Request-Method": "GET"},
+    )
+    assert dev_cors.headers.get("access-control-allow-origin") == "http://localhost:5173"
+    assert dev_cors.headers.get("access-control-allow-credentials") is None
+
+
 def test_bookcase_and_shelf_crud_lifecycle(tmp_path):
     client = make_test_client(tmp_path)
 

@@ -16,6 +16,7 @@ class Settings(BaseSettings):
     app_port: int = 8000
     data_dir: str = "./data"
     log_level: str = "DEBUG"
+    cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
 
     default_ai_provider: str = "gemini"
 
@@ -54,6 +55,10 @@ class Settings(BaseSettings):
     @property
     def frontend_dist_dir(self) -> Path:
         return ROOT_DIR / "frontend" / "dist"
+
+    @property
+    def cors_origins_list(self) -> list[str]:
+        return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
 
 
 settings = Settings()
