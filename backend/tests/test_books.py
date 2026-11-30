@@ -4,7 +4,12 @@ from sqlalchemy.orm import sessionmaker
 from app.database import Base, create_sqlite_engine, get_db
 from app.main import app
 from app.routers import books as books_router
-from app.services.enrichment import EnrichmentCandidate
+from app.services.enrichment import (
+    EnrichmentCandidate,
+    _clean_title_variants,
+    _extract_author_info,
+    _score_candidate,
+)
 
 
 def make_test_client(tmp_path):
@@ -93,7 +98,7 @@ def test_books_crud_filtering_and_shelf_move(tmp_path):
 
 
 def test_single_and_batch_enrichment_preserves_manual_dimensions(tmp_path, monkeypatch):
-    async def fake_fetch(title, authors, language=None, isbn_13=None, isbn_10=None):
+    async def fake_fetch(title, authors, language=None, isbn_13=None, isbn_10=None, runtime=None):
         if "Dune" in title:
             return EnrichmentCandidate(
                 title="Dune",
@@ -158,3 +163,105 @@ def test_single_and_batch_enrichment_preserves_manual_dimensions(tmp_path, monke
     # Single enrich for unmatched book returns matched=False gracefully
     single = client.post(f"/api/books/{b2['id']}/enrich", json={"overwrite": False}).json()
     assert single["matched"] is False
+
+
+def test_bulk_move_and_bulk_delete_books(tmp_path):
+    client = make_test_client(tmp_path)
+    bc = client.post(
+        "/api/bookcases",
+        json={"name": "Estantería", "initial_shelves": {"count": 2, "width_cm": 80.0, "height_cm": 30.0}},
+    ).json()
+    s1 = bc["shelves"][0]["id"]
+    s2 = bc["shelves"][1]["id"]
+
+    ids = []
+    for title in ["Uno", "Dos", "Tres"]:
+        ids.append(client.post("/api/books", json={"title": title, "shelf_id": s1}).json()["id"])
+
+    # Move Dos & Tres to shelf 2
+    mv = client.post("/api/books/bulk-move", json={"book_ids": [ids[1], ids[2]], "target_shelf_id": s2})
+    assert mv.status_code == 200
+    assert mv.json()["moved_count"] == 2
+    assert [b["title"] for b in client.get(f"/api/shelves/{s1}/books").json()] == ["Uno"]
+    assert [b["title"] for b in client.get(f"/api/shelves/{s2}/books").json()] == ["Dos", "Tres"]
+
+    # Bulk delete Uno & Dos
+    dl = client.post("/api/books/bulk-delete", json={"book_ids": [ids[0], ids[1]]})
+    assert dl.status_code == 200
+    assert dl.json()["deleted_count"] == 2
+    remaining_s2 = client.get(f"/api/shelves/{s2}/books").json()
+    assert len(remaining_s2) == 1
+    assert remaining_s2[0]["title"] == "Tres"
+    assert remaining_s2[0]["position_index"] == 0
+
+
+def test_enrichment_title_author_cleaning_and_retry_not_found(tmp_path, monkeypatch):
+    assert "La Torre Oscura" in _clean_title_variants("La Torre Oscura I")
+    assert "Viajar en bici" in _clean_title_variants(
+        "Viajar en bici: Manual práctico de cicloturismo de alforjas"
+    )
+    assert "CASUALIZAR" in _clean_title_variants("CASUALIZAR • Los Once Pasos De La Magia")
+
+    assert _extract_author_info(["Dr. Antonio Linares Rodríguez"])[1] == "Rodríguez"
+    assert _extract_author_info(["P. Kropotkin"])[1] == "Kropotkin"
+    assert _extract_author_info(["VV. AA."]) == (None, None)
+    assert _extract_author_info(["c"]) == (None, None)
+
+    # Abbreviated author ("Auster") should score high against "Paul Auster"
+    score = _score_candidate(
+        query_title="El Palacio de la Luna",
+        query_authors=["Auster"],
+        query_language="es",
+        cand_title="El palacio de la luna",
+        cand_authors=["Paul Auster"],
+        cand_language="es",
+        has_cover=True,
+        has_pages=True,
+    )
+    assert score >= 0.9
+
+    # Test transient rate-limit stays pending (counted in errors), while genuine miss marks not_found
+    call_count = {"n": 0}
+
+    async def fake_fetch(title, authors, language=None, isbn_13=None, isbn_10=None, runtime=None):
+        call_count["n"] += 1
+        if call_count["n"] == 1:
+            if runtime is not None:
+                runtime.google_books_rate_limited = True
+            return None
+        if call_count["n"] == 2:
+            # Clean miss with no transient errors -> should mark not_found
+            return None
+        return EnrichmentCandidate(
+            title=title,
+            authors=authors,
+            cover_url="https://example.com/cover.jpg",
+            synopsis="Sinopsis en español",
+            source="apple_books",
+        )
+
+    monkeypatch.setattr(books_router, "fetch_book_enrichment", fake_fetch)
+    client = make_test_client(tmp_path)
+    b = client.post("/api/books", json={"title": "Fugas", "authors": ["James Rhodes"]}).json()
+
+    # Run 1: Google Books 429 -> stays pending, counted in errors, warning returned
+    first = client.post("/api/books/enrich-batch", json={"only_missing": True}).json()
+    assert first["errors"] == 1
+    assert first["not_found"] == 0
+    assert len(first["warnings"]) == 1
+    assert "429" in first["warnings"][0]
+    assert client.get(f"/api/books/{b['id']}").json()["enrichment_status"] == "pending"
+
+    # Run 2: Clean miss -> marked not_found
+    second = client.post("/api/books/enrich-batch", json={"only_missing": True}).json()
+    assert second["not_found"] == 1
+    assert second["errors"] == 0
+    assert client.get(f"/api/books/{b['id']}").json()["enrichment_status"] == "not_found"
+
+    # Run 3: Retry only_not_found -> enriched cleanly
+    retry = client.post("/api/books/enrich-batch", json={"only_not_found": True}).json()
+    assert retry["processed"] == 1
+    assert retry["enriched"] == 1
+    b_after = client.get(f"/api/books/{b['id']}").json()
+    assert b_after["enrichment_status"] == "enriched"
+    assert b_after["cover_url"] == "https://example.com/cover.jpg"

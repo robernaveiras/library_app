@@ -36,6 +36,60 @@ def estimate_thickness_from_pages(page_count: Optional[int]) -> Optional[float]:
     return round(max(8.0, min(95.0, page_count * 0.065 + 4.0)), 1)
 
 
+def parse_google_volume_info(info: dict[str, Any]) -> dict[str, Any]:
+    """Parse a Google Books volumeInfo dict into normalized book metadata fields."""
+    isbn_10 = None
+    isbn_13 = None
+    for ident in info.get("industryIdentifiers") or []:
+        id_type = ident.get("type")
+        val = ident.get("identifier")
+        if id_type == "ISBN_10":
+            isbn_10 = val
+        elif id_type == "ISBN_13":
+            isbn_13 = val
+
+    dims = info.get("dimensions") or {}
+    height_mm = _parse_cm_to_mm(dims.get("height"))
+    width_mm = _parse_cm_to_mm(dims.get("thickness"))
+    dimensions_source = "api" if (height_mm or width_mm) else None
+
+    page_count = info.get("pageCount")
+    if not isinstance(page_count, int) or page_count <= 0:
+        page_count = None
+
+    if width_mm is None and page_count:
+        width_mm = estimate_thickness_from_pages(page_count)
+        if dimensions_source is None:
+            dimensions_source = "estimated"
+
+    image_links = info.get("imageLinks") or {}
+    cover_url = image_links.get("thumbnail") or image_links.get("smallThumbnail")
+    if isinstance(cover_url, str) and cover_url.startswith("http://"):
+        cover_url = "https://" + cover_url[len("http://") :]
+
+    return {
+        "title": (info.get("title") or "").strip(),
+        "subtitle": info.get("subtitle"),
+        "authors": [
+            a.strip() for a in (info.get("authors") or []) if isinstance(a, str) and a.strip()
+        ],
+        "publisher": info.get("publisher"),
+        "published_year": _parse_year(info.get("publishedDate")),
+        "language": info.get("language"),
+        "isbn_10": isbn_10,
+        "isbn_13": isbn_13,
+        "page_count": page_count,
+        "width_mm": width_mm,
+        "height_mm": height_mm,
+        "dimensions_source": dimensions_source,
+        "cover_url": cover_url,
+        "synopsis": info.get("description"),
+        "categories": [
+            c.strip() for c in (info.get("categories") or []) if isinstance(c, str) and c.strip()
+        ],
+    }
+
+
 async def _fetch_google_books(client: httpx.AsyncClient, isbn: str) -> Optional[IsbnLookupResult]:
     params: dict[str, str] = {"q": f"isbn:{isbn}", "maxResults": "3"}
     if settings.google_books_api_key.strip():
@@ -50,61 +104,29 @@ async def _fetch_google_books(client: httpx.AsyncClient, isbn: str) -> Optional[
     if not items:
         return None
 
-    info: dict[str, Any] = items[0].get("volumeInfo") or {}
-    title = (info.get("title") or "").strip()
-    if not title:
+    parsed = parse_google_volume_info(items[0].get("volumeInfo") or {})
+    if not parsed["title"]:
         return None
 
-    isbn_10 = None
-    isbn_13 = None
-    for ident in info.get("industryIdentifiers") or []:
-        id_type = ident.get("type")
-        val = ident.get("identifier")
-        if id_type == "ISBN_10":
-            isbn_10 = val
-        elif id_type == "ISBN_13":
-            isbn_13 = val
-
-    if len(isbn) == 13 and not isbn_13:
-        isbn_13 = isbn
-    elif len(isbn) == 10 and not isbn_10:
-        isbn_10 = isbn
-
-    dims = info.get("dimensions") or {}
-    height_mm = _parse_cm_to_mm(dims.get("height"))
-    width_mm = _parse_cm_to_mm(dims.get("thickness"))
-    dimensions_source = "api" if (height_mm or width_mm) else None
-
-    page_count = info.get("pageCount")
-    if isinstance(page_count, int) and page_count <= 0:
-        page_count = None
-
-    if width_mm is None and page_count:
-        width_mm = estimate_thickness_from_pages(page_count)
-        if dimensions_source is None:
-            dimensions_source = "estimated"
-
-    image_links = info.get("imageLinks") or {}
-    cover_url = image_links.get("thumbnail") or image_links.get("smallThumbnail")
-    if isinstance(cover_url, str) and cover_url.startswith("http://"):
-        cover_url = "https://" + cover_url[len("http://") :]
+    isbn_10 = parsed["isbn_10"] or (isbn if len(isbn) == 10 else None)
+    isbn_13 = parsed["isbn_13"] or (isbn if len(isbn) == 13 else None)
 
     return IsbnLookupResult(
         isbn=isbn,
-        title=title,
-        subtitle=info.get("subtitle"),
-        authors=[a.strip() for a in (info.get("authors") or []) if isinstance(a, str) and a.strip()],
-        publisher=info.get("publisher"),
-        published_year=_parse_year(info.get("publishedDate")),
-        language=info.get("language"),
+        title=parsed["title"],
+        subtitle=parsed["subtitle"],
+        authors=parsed["authors"],
+        publisher=parsed["publisher"],
+        published_year=parsed["published_year"],
+        language=parsed["language"],
         isbn_10=isbn_10,
         isbn_13=isbn_13,
-        page_count=page_count,
-        width_mm=width_mm,
-        height_mm=height_mm,
-        dimensions_source=dimensions_source,
-        cover_url=cover_url,
-        synopsis=info.get("description"),
+        page_count=parsed["page_count"],
+        width_mm=parsed["width_mm"],
+        height_mm=parsed["height_mm"],
+        dimensions_source=parsed["dimensions_source"],
+        cover_url=parsed["cover_url"],
+        synopsis=parsed["synopsis"],
         source="google_books",
     )
 

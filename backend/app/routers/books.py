@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
-from app.database import get_db
+from app.database import get_db, renormalize_shelf_placements
 from app.models import Book, BookPlacement, BookTag, Shelf
 from app.schemas.book import (
     BatchEnrichRequest,
@@ -17,12 +17,20 @@ from app.schemas.book import (
     BookRead,
     BookTagBrief,
     BookUpdate,
+    BulkDeleteBooksRequest,
+    BulkDeleteBooksResponse,
+    BulkMoveBooksRequest,
+    BulkMoveBooksResponse,
     EnrichBookRequest,
     EnrichBookResponse,
     EnrichmentStatus,
     InventoryStats,
 )
-from app.services.enrichment import EnrichmentCandidate, fetch_book_enrichment
+from app.services.enrichment import (
+    EnrichmentCandidate,
+    EnrichmentRuntimeState,
+    fetch_book_enrichment,
+)
 from app.services.isbn_lookup import estimate_thickness_from_pages
 
 router = APIRouter(prefix="/api", tags=["books"])
@@ -69,10 +77,6 @@ def _get_enrichment_status(book: Book) -> EnrichmentStatus:
     if stored == "not_found":
         return "not_found"
     return "pending"
-
-
-def _needs_enrichment(book: Book) -> bool:
-    return _get_enrichment_status(book) == "pending"
 
 
 def serialize_book(book: Book) -> BookRead:
@@ -148,16 +152,6 @@ def _get_book_or_404(db: Session, book_id: int) -> Book:
     if not book:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Libro no encontrado")
     return book
-
-
-def _renormalize_shelf_positions(db: Session, shelf_id: int) -> None:
-    placements = db.scalars(
-        select(BookPlacement)
-        .where(BookPlacement.shelf_id == shelf_id)
-        .order_by(BookPlacement.position_index, BookPlacement.id)
-    ).all()
-    for idx, p in enumerate(placements):
-        p.position_index = idx
 
 
 def apply_enrichment_to_book(
@@ -280,7 +274,7 @@ def list_books(
     genre: Optional[str] = Query(None),
     language: Optional[str] = Query(None),
     tag_id: Optional[int] = Query(None),
-    enrichment: Literal["all", "enriched", "pending", "not_found", "missing_metadata"] = Query("all"),
+    enrichment: Literal["all", "enriched", "pending", "not_found"] = Query("all"),
     sort_by: Literal["location", "title", "author", "year", "pages", "created_at"] = Query("location"),
     sort_dir: Literal["asc", "desc"] = Query("asc"),
     db: Session = Depends(get_db),
@@ -318,7 +312,7 @@ def list_books(
         serialized = [b for b in serialized if any(t.id == tag_id for t in b.tags)]
     if enrichment == "enriched":
         serialized = [b for b in serialized if b.enrichment_status == "enriched"]
-    elif enrichment in ("pending", "missing_metadata"):
+    elif enrichment == "pending":
         serialized = [b for b in serialized if b.enrichment_status == "pending"]
     elif enrichment == "not_found":
         serialized = [b for b in serialized if b.enrichment_status == "not_found"]
@@ -411,6 +405,105 @@ def create_book(payload: BookCreate, db: Session = Depends(get_db)) -> BookRead:
     return serialize_book(_get_book_or_404(db, book.id))
 
 
+@router.post("/books/bulk-move", response_model=BulkMoveBooksResponse)
+def bulk_move_books(
+    payload: BulkMoveBooksRequest, db: Session = Depends(get_db)
+) -> BulkMoveBooksResponse:
+    if payload.target_shelf_id is not None:
+        target_shelf = db.get(Shelf, payload.target_shelf_id)
+        if not target_shelf:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Balda de destino no encontrada",
+            )
+
+    books = list(
+        db.scalars(_book_query().where(Book.id.in_(payload.book_ids))).all()
+    )
+    if not books:
+        return BulkMoveBooksResponse(moved_count=0, target_shelf_id=payload.target_shelf_id)
+
+    # Preserve current shelf/position order (or request order for unplaced books)
+    req_order = {bid: i for i, bid in enumerate(payload.book_ids)}
+    books.sort(
+        key=lambda b: (
+            b.placement.shelf_id if b.placement else 999999,
+            b.placement.position_index if b.placement else req_order.get(b.id, 999999),
+            b.id,
+        )
+    )
+
+    affected_source_shelves: set[int] = set()
+    moved_count = 0
+
+    if payload.target_shelf_id is None:
+        for book in books:
+            if book.placement is not None:
+                affected_source_shelves.add(book.placement.shelf_id)
+                db.delete(book.placement)
+                moved_count += 1
+        db.flush()
+    else:
+        existing_target_count = len(
+            db.scalars(
+                select(BookPlacement).where(
+                    BookPlacement.shelf_id == payload.target_shelf_id,
+                    ~BookPlacement.book_id.in_([b.id for b in books]),
+                )
+            ).all()
+        )
+        offset = 0
+        for book in books:
+            if book.placement is not None:
+                if book.placement.shelf_id != payload.target_shelf_id:
+                    affected_source_shelves.add(book.placement.shelf_id)
+                    book.placement.shelf_id = payload.target_shelf_id
+                    book.placement.position_index = existing_target_count + offset
+                    offset += 1
+                    moved_count += 1
+            else:
+                db.add(
+                    BookPlacement(
+                        book_id=book.id,
+                        shelf_id=payload.target_shelf_id,
+                        position_index=existing_target_count + offset,
+                        orientation="vertical",
+                        row_depth=1,
+                    )
+                )
+                offset += 1
+                moved_count += 1
+        db.flush()
+        renormalize_shelf_placements(db, payload.target_shelf_id)
+
+    for old_sid in affected_source_shelves:
+        renormalize_shelf_placements(db, old_sid)
+
+    db.commit()
+    return BulkMoveBooksResponse(
+        moved_count=moved_count, target_shelf_id=payload.target_shelf_id
+    )
+
+
+@router.post("/books/bulk-delete", response_model=BulkDeleteBooksResponse)
+def bulk_delete_books(
+    payload: BulkDeleteBooksRequest, db: Session = Depends(get_db)
+) -> BulkDeleteBooksResponse:
+    books = list(
+        db.scalars(_book_query().where(Book.id.in_(payload.book_ids))).all()
+    )
+    affected_shelves: set[int] = set()
+    for book in books:
+        if book.placement is not None:
+            affected_shelves.add(book.placement.shelf_id)
+        db.delete(book)
+    db.flush()
+    for sid in affected_shelves:
+        renormalize_shelf_placements(db, sid)
+    db.commit()
+    return BulkDeleteBooksResponse(deleted_count=len(books))
+
+
 @router.get("/books/{book_id}", response_model=BookRead)
 def get_book(book_id: int, db: Session = Depends(get_db)) -> BookRead:
     return serialize_book(_get_book_or_404(db, book_id))
@@ -463,7 +556,7 @@ def update_book(book_id: int, payload: BookUpdate, db: Session = Depends(get_db)
                 old_shelf_id = book.placement.shelf_id
                 db.delete(book.placement)
                 db.flush()
-                _renormalize_shelf_positions(db, old_shelf_id)
+                renormalize_shelf_placements(db, old_shelf_id)
         else:
             target_shelf = db.get(Shelf, new_shelf_id)
             if not target_shelf:
@@ -497,7 +590,7 @@ def update_book(book_id: int, payload: BookUpdate, db: Session = Depends(get_db)
                 if new_orientation:
                     book.placement.orientation = new_orientation
                 db.flush()
-                _renormalize_shelf_positions(db, old_shelf_id)
+                renormalize_shelf_placements(db, old_shelf_id)
             elif new_orientation:
                 book.placement.orientation = new_orientation
     elif new_orientation and book.placement is not None:
@@ -514,7 +607,7 @@ def delete_book(book_id: int, db: Session = Depends(get_db)) -> None:
     db.delete(book)
     db.flush()
     if old_shelf_id is not None:
-        _renormalize_shelf_positions(db, old_shelf_id)
+        renormalize_shelf_placements(db, old_shelf_id)
     db.commit()
 
 
@@ -525,24 +618,28 @@ async def enrich_single_book(
     db: Session = Depends(get_db),
 ) -> EnrichBookResponse:
     book = _get_book_or_404(db, book_id)
+    runtime = EnrichmentRuntimeState()
     candidate = await fetch_book_enrichment(
         title=book.title,
         authors=_load_authors(book),
         language=book.language,
         isbn_13=book.isbn_13,
         isbn_10=book.isbn_10,
+        runtime=runtime,
     )
     now_iso = datetime.now(timezone.utc).isoformat()
     if not candidate:
-        _set_extra_attributes(
-            book, {"enrichment_status": "not_found", "enriched_at": now_iso}
-        )
-        db.commit()
+        if not runtime.had_transient_issue:
+            _set_extra_attributes(
+                book, {"enrichment_status": "not_found", "enriched_at": now_iso}
+            )
+            db.commit()
         return EnrichBookResponse(
             book=serialize_book(_get_book_or_404(db, book_id)),
             matched=False,
             source=None,
             updated_fields=[],
+            warnings=runtime.warnings(),
         )
 
     updated_fields = apply_enrichment_to_book(book, candidate, overwrite=payload.overwrite)
@@ -560,6 +657,7 @@ async def enrich_single_book(
         matched=True,
         source=candidate.source,
         updated_fields=updated_fields,
+        warnings=runtime.warnings(),
     )
 
 
@@ -576,20 +674,31 @@ async def enrich_books_batch(
     targets: list[Book] = []
     skipped = 0
     for b in books:
-        if payload.only_missing and not payload.overwrite and _get_enrichment_status(b) != "pending":
+        est = _get_enrichment_status(b)
+        if payload.only_not_found:
+            if est != "not_found":
+                skipped += 1
+                continue
+        elif payload.only_missing and not payload.overwrite and est != "pending":
             skipped += 1
             continue
         targets.append(b)
 
     if not targets:
         return BatchEnrichResponse(
-            processed=0, enriched=0, not_found=0, skipped=skipped, errors=0
+            processed=0, enriched=0, not_found=0, skipped=skipped, errors=0, warnings=[]
         )
 
-    semaphore = asyncio.Semaphore(4)
+    runtime = EnrichmentRuntimeState()
+    semaphore = asyncio.Semaphore(3)
 
     async def fetch_one(book_item: Book):
         async with semaphore:
+            book_rt = EnrichmentRuntimeState(
+                google_books_rate_limited=runtime.google_books_rate_limited,
+                open_library_rate_limited=runtime.open_library_rate_limited,
+                apple_books_rate_limited=runtime.apple_books_rate_limited,
+            )
             try:
                 cand = await fetch_book_enrichment(
                     title=book_item.title,
@@ -597,10 +706,15 @@ async def enrich_books_batch(
                     language=book_item.language,
                     isbn_13=book_item.isbn_13,
                     isbn_10=book_item.isbn_10,
+                    runtime=book_rt,
                 )
-                return book_item.id, cand, None
+                runtime.google_books_rate_limited |= book_rt.google_books_rate_limited
+                runtime.open_library_rate_limited |= book_rt.open_library_rate_limited
+                runtime.apple_books_rate_limited |= book_rt.apple_books_rate_limited
+                runtime.network_errors += book_rt.network_errors
+                return book_item.id, cand, None, book_rt.had_transient_issue
             except Exception as exc:
-                return book_item.id, None, exc
+                return book_item.id, None, exc, True
 
     results = await asyncio.gather(*(fetch_one(b) for b in targets))
     book_by_id = {b.id: b for b in targets}
@@ -610,16 +724,20 @@ async def enrich_books_batch(
     not_found = 0
     errors = 0
 
-    for bid, cand, err in results:
+    for bid, cand, err, had_transient in results:
         book_obj = book_by_id[bid]
         if err is not None:
             errors += 1
             continue
         if cand is None:
-            _set_extra_attributes(
-                book_obj, {"enrichment_status": "not_found", "enriched_at": now_iso}
-            )
-            not_found += 1
+            if had_transient:
+                # Keep book pending so transient network/429 failures aren't buried in not_found
+                errors += 1
+            else:
+                _set_extra_attributes(
+                    book_obj, {"enrichment_status": "not_found", "enriched_at": now_iso}
+                )
+                not_found += 1
             continue
         apply_enrichment_to_book(book_obj, cand, overwrite=payload.overwrite)
         _set_extra_attributes(
@@ -639,4 +757,5 @@ async def enrich_books_batch(
         not_found=not_found,
         skipped=skipped,
         errors=errors,
+        warnings=runtime.warnings(),
     )

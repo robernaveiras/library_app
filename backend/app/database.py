@@ -1,5 +1,5 @@
 from collections.abc import Generator
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine, event, select
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 from app.config import settings
@@ -46,3 +46,16 @@ def get_db() -> Generator[Session, None, None]:
         yield db
     finally:
         db.close()
+
+
+def renormalize_shelf_placements(db: Session, shelf_id: int) -> None:
+    """Keep BookPlacement.position_index contiguous (0..N-1) on a shelf."""
+    from app.models import BookPlacement
+
+    placements = db.scalars(
+        select(BookPlacement)
+        .where(BookPlacement.shelf_id == shelf_id)
+        .order_by(BookPlacement.position_index, BookPlacement.id)
+    ).all()
+    for idx, placement in enumerate(placements):
+        placement.position_index = idx

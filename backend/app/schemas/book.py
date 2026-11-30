@@ -115,11 +115,13 @@ class EnrichBookResponse(BaseModel):
     matched: bool
     source: Optional[str] = None
     updated_fields: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
 
 
 class BatchEnrichRequest(BaseModel):
     book_ids: Optional[list[int]] = None
     only_missing: bool = True
+    only_not_found: bool = False
     overwrite: bool = False
 
 
@@ -129,6 +131,7 @@ class BatchEnrichResponse(BaseModel):
     not_found: int
     skipped: int
     errors: int
+    warnings: list[str] = Field(default_factory=list)
 
 
 class InventoryStats(BaseModel):
@@ -143,3 +146,21 @@ class InventoryStats(BaseModel):
     estimated_linear_meters: float
     languages: list[str] = Field(default_factory=list)
     genres: list[str] = Field(default_factory=list)
+
+
+class BulkMoveBooksRequest(BaseModel):
+    book_ids: list[int] = Field(..., min_length=1)
+    target_shelf_id: Optional[int] = None
+
+
+class BulkMoveBooksResponse(BaseModel):
+    moved_count: int
+    target_shelf_id: Optional[int] = None
+
+
+class BulkDeleteBooksRequest(BaseModel):
+    book_ids: list[int] = Field(..., min_length=1)
+
+
+class BulkDeleteBooksResponse(BaseModel):
+    deleted_count: int
