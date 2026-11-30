@@ -6,17 +6,15 @@ import {
   Bookmark,
   CheckCircle2,
   Clock,
-  LayoutGrid,
-  List,
   Loader2,
   MapPin,
   Plus,
   Ruler,
-  Search,
   Sparkles,
 } from "lucide-react";
 import { api } from "../api/client";
 import { BookDetailModal } from "../components/BookDetailModal";
+import { InventoryFiltersBar } from "../components/InventoryFiltersBar";
 import { useTasks } from "../context/TaskContext";
 import type {
   Book,
@@ -110,12 +108,32 @@ export function InventoryPage({
   const batchEnriching = isTaskRunning("enrich:batch");
   const [enrichingBookId, setEnrichingBookId] = useState<number | null>(null);
   const [banner, setBanner] = useState<string | null>(null);
+  const [warningBanner, setWarningBanner] = useState<string | null>(null);
 
   // Detail/Create modal
   const [modalOpen, setModalOpen] = useState(false);
   const [editingBook, setEditingBook] = useState<Book | null>(null);
 
-  const loadInventory = useCallback(async () => {
+  // Bulk selection state
+  const [selectMode, setSelectMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
+  const [bulkShelfId, setBulkShelfId] = useState<string>("");
+  const [bulkBusy, setBulkBusy] = useState(false);
+
+  const loadGlobalMeta = useCallback(async () => {
+    try {
+      const [statsData, tagsData] = await Promise.all([
+        api.getInventoryStats(),
+        api.listTags(),
+      ]);
+      setStats(statsData);
+      setTags(tagsData);
+    } catch {
+      // non-fatal metadata refresh
+    }
+  }, []);
+
+  const loadBooks = useCallback(async () => {
     setError(null);
     try {
       const params: BookListParams = {
@@ -128,14 +146,8 @@ export function InventoryPage({
         enrichment: enrichmentFilter,
         sort_by: sortBy,
       };
-      const [booksData, statsData, tagsData] = await Promise.all([
-        api.listBooks(params),
-        api.getInventoryStats(),
-        api.listTags(),
-      ]);
+      const booksData = await api.listBooks(params);
       setBooks(booksData);
-      setStats(statsData);
-      setTags(tagsData);
     } catch (err) {
       setError(err instanceof Error ? err.message : "No se pudo cargar el inventario.");
     } finally {
@@ -143,26 +155,43 @@ export function InventoryPage({
     }
   }, [search, bookcaseId, readingStatus, genreFilter, tagFilter, language, enrichmentFilter, sortBy]);
 
+  // Global stats & tags only reload on mount or real data mutations (not on search keystrokes)
+  useEffect(() => {
+    void loadGlobalMeta();
+  }, [loadGlobalMeta, dataVersion]);
+
   useEffect(() => {
     const timer = setTimeout(() => {
-      void loadInventory();
+      void loadBooks();
     }, 150);
     return () => clearTimeout(timer);
-  }, [loadInventory, dataVersion]);
+  }, [loadBooks, dataVersion]);
 
   const handleSaved = async () => {
-    await Promise.all([loadInventory(), onBookcasesChanged()]);
+    await Promise.all([loadBooks(), loadGlobalMeta(), onBookcasesChanged()]);
   };
 
-  const handleBatchEnrich = async () => {
+  const handleBatchEnrich = async (onlyNotFound = false) => {
     setBanner(null);
+    setWarningBanner(null);
     setError(null);
-    const pendingCount = stats?.needs_enrichment_count ?? 0;
+    const count = onlyNotFound
+      ? (stats?.not_found_enrichment_count ?? 0)
+      : (stats?.needs_enrichment_count ?? 0);
+    const label = onlyNotFound
+      ? `Reintentando ${count} libros sin coincidencia (Google Books / Open Library / Apple Books)...`
+      : `Enriqueciendo ${count > 0 ? `${count} libros pendientes` : "inventario"} (Google Books / Open Library / Apple Books)...`;
+
     const res = await runTask({
-      key: "enrich:batch",
-      label: `Enriqueciendo ${pendingCount > 0 ? `${pendingCount} libros pendientes` : "inventario"} con Google Books / Open Library...`,
+      key: onlyNotFound ? "enrich:batch:retry" : "enrich:batch:pending",
+      label,
       tab: "inventory",
-      run: () => api.enrichBooksBatch({ only_missing: true, overwrite: false }),
+      run: () =>
+        api.enrichBooksBatch({
+          only_missing: !onlyNotFound,
+          only_not_found: onlyNotFound,
+          overwrite: false,
+        }),
       formatSuccess: (out) =>
         `Enriquecimiento terminado: ${out.enriched} enriquecidos, ${out.not_found} sin coincidencia, ${out.skipped} omitidos.`,
       onSuccess: async () => {
@@ -171,8 +200,11 @@ export function InventoryPage({
     });
     if (res) {
       setBanner(
-        `Enriquecimiento completado: ${res.enriched} enriquecidos, ${res.not_found} sin coincidencia, ${res.skipped} ya procesados.`
+        `Enriquecimiento completado: ${res.enriched} enriquecidos, ${res.not_found} sin coincidencia, ${res.skipped} omitidos.`
       );
+      if (res.warnings && res.warnings.length > 0) {
+        setWarningBanner(res.warnings.join(" · "));
+      }
     }
   };
 
@@ -180,6 +212,7 @@ export function InventoryPage({
     e.stopPropagation();
     setEnrichingBookId(book.id);
     setBanner(null);
+    setWarningBanner(null);
     setError(null);
     try {
       const res = await runTask({
@@ -201,6 +234,9 @@ export function InventoryPage({
             ? `"${book.title}" enriquecido desde ${res.source} (${res.updated_fields.length} campos).`
             : `No se encontraron datos automáticos para "${book.title}". Abre su ficha para buscar por ISBN.`
         );
+        if (res.warnings && res.warnings.length > 0) {
+          setWarningBanner(res.warnings.join(" · "));
+        }
       }
     } finally {
       setEnrichingBookId(null);
@@ -212,9 +248,66 @@ export function InventoryPage({
     const nextStatus: ReadingStatus = book.reading_status === "unread" ? "read" : "unread";
     try {
       await api.updateBook(book.id, { reading_status: nextStatus });
-      await loadInventory();
+      await Promise.all([loadBooks(), loadGlobalMeta()]);
     } catch (err) {
       setError(err instanceof Error ? err.message : "No se pudo actualizar el estado.");
+    }
+  };
+
+  const toggleSelected = (bookId: number) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(bookId)) next.delete(bookId);
+      else next.add(bookId);
+      return next;
+    });
+  };
+
+  const handleBulkMove = async () => {
+    if (selectedIds.size === 0 || !bulkShelfId) return;
+    const targetId = bulkShelfId === "__unplaced__" ? null : Number(bulkShelfId);
+    setBulkBusy(true);
+    setError(null);
+    setBanner(null);
+    try {
+      const res = await api.bulkMoveBooks(Array.from(selectedIds), targetId);
+      setSelectedIds(new Set());
+      setSelectMode(false);
+      setBanner(
+        targetId != null
+          ? `Movidos ${res.moved_count} libros a la balda seleccionada.`
+          : `${res.moved_count} libros marcados como sin ubicar.`
+      );
+      await handleSaved();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "No se pudieron mover los libros.");
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
+  const handleBulkDelete = async () => {
+    if (selectedIds.size === 0) return;
+    if (
+      !window.confirm(
+        `¿Eliminar los ${selectedIds.size} libros seleccionados de tu biblioteca?`
+      )
+    ) {
+      return;
+    }
+    setBulkBusy(true);
+    setError(null);
+    setBanner(null);
+    try {
+      const res = await api.bulkDeleteBooks(Array.from(selectedIds));
+      setSelectedIds(new Set());
+      setSelectMode(false);
+      setBanner(`Eliminados ${res.deleted_count} libros.`);
+      await handleSaved();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "No se pudieron eliminar los libros.");
+    } finally {
+      setBulkBusy(false);
     }
   };
 
@@ -244,7 +337,7 @@ export function InventoryPage({
             <button
               type="button"
               disabled={batchEnriching}
-              onClick={() => void handleBatchEnrich()}
+              onClick={() => void handleBatchEnrich(false)}
               className="inline-flex items-center gap-2 rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-sm font-medium text-amber-950 hover:bg-amber-100 disabled:opacity-60 cursor-pointer"
             >
               {batchEnriching ? (
@@ -257,6 +350,22 @@ export function InventoryPage({
                   ? "Enriqueciendo..."
                   : `Enriquecer pendientes (${stats.needs_enrichment_count})`}
               </span>
+            </button>
+          )}
+
+          {stats && stats.not_found_enrichment_count > 0 && (
+            <button
+              type="button"
+              disabled={batchEnriching}
+              onClick={() => void handleBatchEnrich(true)}
+              className="inline-flex items-center gap-2 rounded-xl border border-stone-300 bg-white px-3.5 py-2.5 text-sm font-medium text-stone-700 hover:bg-stone-50 disabled:opacity-60 cursor-pointer"
+            >
+              {batchEnriching ? (
+                <Loader2 className="h-4 w-4 animate-spin text-amber-800" />
+              ) : (
+                <Sparkles className="h-4 w-4 text-stone-500" />
+              )}
+              <span>Reintentar sin coincidencia ({stats.not_found_enrichment_count})</span>
             </button>
           )}
 
@@ -327,160 +436,56 @@ export function InventoryPage({
         </div>
       )}
 
+      {warningBanner && (
+        <div className="flex items-start gap-2.5 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-950">
+          <AlertCircle className="h-4 w-4 shrink-0 mt-0.5 text-amber-700" />
+          <span>{warningBanner}</span>
+        </div>
+      )}
+
       {error && (
         <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
           {error}
         </div>
       )}
 
-      {/* Search & Filters */}
-      <div className="rounded-2xl border border-stone-200 bg-white p-4 shadow-2xs space-y-3">
-        <div className="flex flex-col sm:flex-row gap-3">
-          <div className="relative flex-1">
-            <Search className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-stone-400" />
-            <input
-              type="text"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Buscar por título, autor, editorial, ISBN o saga..."
-              className="w-full rounded-xl border border-stone-300 pl-10 pr-3.5 py-2 text-sm focus:border-amber-700 focus:outline-none focus:ring-2 focus:ring-amber-700/15"
-            />
-          </div>
-
-          <div className="flex items-center gap-1 rounded-xl bg-stone-100 p-1 self-start sm:self-auto">
-            <button
-              type="button"
-              onClick={() => setViewMode("grid")}
-              title="Vista tarjetas"
-              className={`rounded-lg px-2.5 py-1.5 text-xs font-medium inline-flex items-center gap-1 cursor-pointer ${
-                viewMode === "grid" ? "bg-white text-stone-900 shadow-2xs" : "text-stone-600"
-              }`}
-            >
-              <LayoutGrid className="h-3.5 w-3.5" />
-              <span>Tarjetas</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setViewMode("list")}
-              title="Vista lista"
-              className={`rounded-lg px-2.5 py-1.5 text-xs font-medium inline-flex items-center gap-1 cursor-pointer ${
-                viewMode === "list" ? "bg-white text-stone-900 shadow-2xs" : "text-stone-600"
-              }`}
-            >
-              <List className="h-3.5 w-3.5" />
-              <span>Lista</span>
-            </button>
-          </div>
-        </div>
-
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
-          <select
-            value={bookcaseId}
-            onChange={(e) => setBookcaseId(e.target.value)}
-            className="rounded-lg border border-stone-200 bg-white px-2.5 py-1.5 text-xs text-stone-700 focus:border-amber-700 focus:outline-none"
-          >
-            <option value="">Todas las estanterías</option>
-            {bookcases.map((bc) => (
-              <option key={bc.id} value={bc.id}>
-                {bc.name}
-              </option>
-            ))}
-          </select>
-
-          <select
-            value={genreFilter}
-            onChange={(e) => setGenreFilter(e.target.value)}
-            className="rounded-lg border border-stone-200 bg-white px-2.5 py-1.5 text-xs text-stone-700 focus:border-amber-700 focus:outline-none"
-          >
-            <option value="">Todos los géneros</option>
-            {(stats?.genres ?? []).map((g) => (
-              <option key={g} value={g}>
-                {g}
-              </option>
-            ))}
-          </select>
-
-          <select
-            value={tagFilter}
-            onChange={(e) => setTagFilter(e.target.value)}
-            className="rounded-lg border border-stone-200 bg-white px-2.5 py-1.5 text-xs text-stone-700 focus:border-amber-700 focus:outline-none"
-          >
-            <option value="">Todas las categorías</option>
-            {tags.map((t) => (
-              <option key={t.id} value={t.id}>
-                {t.name} ({t.book_count})
-              </option>
-            ))}
-          </select>
-
-          <select
-            value={readingStatus}
-            onChange={(e) => setReadingStatus(e.target.value)}
-            className="rounded-lg border border-stone-200 bg-white px-2.5 py-1.5 text-xs text-stone-700 focus:border-amber-700 focus:outline-none"
-          >
-            <option value="">Cualquier estado</option>
-            <option value="unread">Pendiente de leer</option>
-            <option value="reading">Leyendo</option>
-            <option value="read">Leído</option>
-            <option value="unknown">Sin definir</option>
-          </select>
-
-          <select
-            value={enrichmentFilter}
-            onChange={(e) =>
-              setEnrichmentFilter(
-                e.target.value as "all" | "enriched" | "pending" | "not_found"
-              )
-            }
-            className="rounded-lg border border-stone-200 bg-white px-2.5 py-1.5 text-xs text-stone-700 focus:border-amber-700 focus:outline-none"
-          >
-            <option value="all">Enriquecimiento: todos</option>
-            <option value="pending">Sin enriquecer</option>
-            <option value="enriched">Enriquecidos</option>
-            <option value="not_found">Sin coincidencia</option>
-          </select>
-
-          <select
-            value={sortBy}
-            onChange={(e) => setSortBy(e.target.value as BookListParams["sort_by"])}
-            className="rounded-lg border border-stone-200 bg-white px-2.5 py-1.5 text-xs text-stone-700 focus:border-amber-700 focus:outline-none"
-          >
-            <option value="location">Orden: Ubicación</option>
-            <option value="title">Orden: Título A-Z</option>
-            <option value="author">Orden: Autor A-Z</option>
-            <option value="year">Orden: Año</option>
-            <option value="pages">Orden: Páginas</option>
-            <option value="created_at">Orden: Recientes</option>
-          </select>
-        </div>
-
-        {(stats?.languages.length ?? 0) > 1 && (
-          <div className="flex flex-wrap items-center gap-1.5 pt-1">
-            <span className="text-[11px] text-stone-500 mr-1">Idioma:</span>
-            <button
-              type="button"
-              onClick={() => setLanguage("")}
-              className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium cursor-pointer ${
-                language === "" ? "bg-stone-800 text-white" : "bg-stone-100 text-stone-600"
-              }`}
-            >
-              Todos
-            </button>
-            {(stats?.languages ?? []).map((lang) => (
-              <button
-                key={lang}
-                type="button"
-                onClick={() => setLanguage(lang)}
-                className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium uppercase cursor-pointer ${
-                  language === lang ? "bg-stone-800 text-white" : "bg-stone-100 text-stone-600"
-                }`}
-              >
-                {lang}
-              </button>
-            ))}
-          </div>
-        )}
-      </div>
+      <InventoryFiltersBar
+        bookcases={bookcases}
+        tags={tags}
+        stats={stats}
+        search={search}
+        onSearchChange={setSearch}
+        bookcaseId={bookcaseId}
+        onBookcaseIdChange={setBookcaseId}
+        genreFilter={genreFilter}
+        onGenreFilterChange={setGenreFilter}
+        tagFilter={tagFilter}
+        onTagFilterChange={setTagFilter}
+        readingStatus={readingStatus}
+        onReadingStatusChange={setReadingStatus}
+        enrichmentFilter={enrichmentFilter}
+        onEnrichmentFilterChange={setEnrichmentFilter}
+        language={language}
+        onLanguageChange={setLanguage}
+        sortBy={sortBy}
+        onSortByChange={setSortBy}
+        viewMode={viewMode}
+        onViewModeChange={setViewMode}
+        selectMode={selectMode}
+        onToggleSelectMode={() => {
+          setSelectMode((v) => !v);
+          setSelectedIds(new Set());
+        }}
+        selectedCount={selectedIds.size}
+        visibleCount={books.length}
+        onSelectAllVisible={() => setSelectedIds(new Set(books.map((b) => b.id)))}
+        onClearSelection={() => setSelectedIds(new Set())}
+        bulkShelfId={bulkShelfId}
+        onBulkShelfIdChange={setBulkShelfId}
+        bulkBusy={bulkBusy}
+        onBulkMove={() => void handleBulkMove()}
+        onBulkDelete={() => void handleBulkDelete()}
+      />
 
       {/* Book list / grid */}
       {loading ? (
@@ -512,15 +517,33 @@ export function InventoryPage({
             const statusInfo = STATUS_BADGE[book.reading_status];
             const enrichInfo = ENRICHMENT_BADGE[book.enrichment_status ?? "pending"];
             const EnrichIcon = enrichInfo.icon;
+            const isSelected = selectedIds.has(book.id);
             return (
               <article
                 key={book.id}
                 onClick={() => {
-                  setEditingBook(book);
-                  setModalOpen(true);
+                  if (selectMode) {
+                    toggleSelected(book.id);
+                  } else {
+                    setEditingBook(book);
+                    setModalOpen(true);
+                  }
                 }}
-                className="group rounded-2xl border border-stone-200 bg-white p-4 shadow-2xs hover:border-amber-700/40 hover:shadow-xs transition-all cursor-pointer flex gap-3.5"
+                className={`group rounded-2xl border p-4 shadow-2xs transition-all cursor-pointer flex gap-3.5 ${
+                  selectMode && isSelected
+                    ? "border-amber-700 bg-amber-50/50 ring-2 ring-amber-700/20"
+                    : "border-stone-200 bg-white hover:border-amber-700/40 hover:shadow-xs"
+                }`}
               >
+                {selectMode && (
+                  <input
+                    type="checkbox"
+                    checked={isSelected}
+                    onChange={() => toggleSelected(book.id)}
+                    onClick={(e) => e.stopPropagation()}
+                    className="mt-1 h-4 w-4 shrink-0 accent-amber-800"
+                  />
+                )}
                 {/* Cover */}
                 {book.cover_url ? (
                   <img
@@ -649,15 +672,31 @@ export function InventoryPage({
             const statusInfo = STATUS_BADGE[book.reading_status];
             const enrichInfo = ENRICHMENT_BADGE[book.enrichment_status ?? "pending"];
             const EnrichIcon = enrichInfo.icon;
+            const isSelected = selectedIds.has(book.id);
             return (
               <div
                 key={book.id}
                 onClick={() => {
-                  setEditingBook(book);
-                  setModalOpen(true);
+                  if (selectMode) {
+                    toggleSelected(book.id);
+                  } else {
+                    setEditingBook(book);
+                    setModalOpen(true);
+                  }
                 }}
-                className="flex items-center gap-3 px-4 py-3 hover:bg-stone-50/80 transition-colors cursor-pointer"
+                className={`flex items-center gap-3 px-4 py-3 transition-colors cursor-pointer ${
+                  selectMode && isSelected ? "bg-amber-50/70" : "hover:bg-stone-50/80"
+                }`}
               >
+                {selectMode && (
+                  <input
+                    type="checkbox"
+                    checked={isSelected}
+                    onChange={() => toggleSelected(book.id)}
+                    onClick={(e) => e.stopPropagation()}
+                    className="h-4 w-4 shrink-0 accent-amber-800"
+                  />
+                )}
                 {book.cover_url ? (
                   <img
                     src={book.cover_url}

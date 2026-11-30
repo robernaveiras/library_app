@@ -1,18 +1,16 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
-  BookOpen,
   Camera,
   CheckCircle2,
-  Clock,
   ImageUp,
   Loader2,
   Sparkles,
-  Trash2,
 } from "lucide-react";
 import { api } from "../api/client";
 import { AIModelSelector } from "../components/AIModelSelector";
 import { ScanReviewView } from "../components/ScanReviewView";
+import { ShelfSidebarPanel } from "../components/ShelfSidebarPanel";
 import { useTasks } from "../context/TaskContext";
 import type {
   AISelection,
@@ -58,17 +56,31 @@ export function ScanPage({
     }
     return allShelves[0]?.shelf.id ?? null;
   });
+  const appliedInitialShelfRef = useRef<number | null>(
+    initialShelfId && allShelves.some((x) => x.shelf.id === initialShelfId) ? initialShelfId : null
+  );
 
+  // Sync URL initialShelfId only once per distinct initialShelfId value (never snap back on manual changes)
   useEffect(() => {
-    if (initialShelfId && allShelves.some((x) => x.shelf.id === initialShelfId)) {
+    if (
+      initialShelfId != null &&
+      appliedInitialShelfRef.current !== initialShelfId &&
+      allShelves.some((x) => x.shelf.id === initialShelfId)
+    ) {
+      appliedInitialShelfRef.current = initialShelfId;
       setSelectedShelfId(initialShelfId);
-    } else if (
+    }
+  }, [initialShelfId, allShelves]);
+
+  // Fallback only when no valid shelf is currently selected
+  useEffect(() => {
+    if (
       selectedShelfId === null ||
       !allShelves.some((x) => x.shelf.id === selectedShelfId)
     ) {
       setSelectedShelfId(allShelves[0]?.shelf.id ?? null);
     }
-  }, [initialShelfId, allShelves, selectedShelfId]);
+  }, [allShelves, selectedShelfId]);
 
   const selectedPair = useMemo(
     () => allShelves.find((x) => x.shelf.id === selectedShelfId) ?? null,
@@ -199,17 +211,74 @@ export function ScanPage({
     }
   };
 
-  const handleConfirmScan = async (replaceExisting: boolean, books: ConfirmScanBookItem[]) => {
+  const handleConfirmScan = async (
+    replaceExisting: boolean,
+    books: ConfirmScanBookItem[],
+    targetShelfId: number
+  ) => {
     if (!activeScan) return;
-    const res = await api.confirmScan(activeScan.id, replaceExisting, books);
+    const res = await api.confirmScan(activeScan.id, replaceExisting, books, targetShelfId);
     setActiveScan(null);
+    setSelectedShelfId(res.shelf_id);
+    const targetInfo = allShelves.find((x) => x.shelf.id === res.shelf_id);
     setSuccessBanner(
-      `Guardados ${res.confirmed_count} ${res.confirmed_count === 1 ? "libro" : "libros"} en ${selectedPair?.shelf.label ?? "la balda"}. Total en la balda: ${res.books.length}.`
+      `Guardados ${res.confirmed_count} ${res.confirmed_count === 1 ? "libro" : "libros"} en ${targetInfo ? `${targetInfo.bookcase.name} · ${targetInfo.shelf.label}` : "la balda"}. Total en la balda: ${res.books.length}.`
     );
     await Promise.all([
       onBookcasesChanged(),
       loadShelfDetails(res.shelf_id),
     ]);
+  };
+
+  const handleMoveScan = async (scanId: number, targetShelfId: number) => {
+    setError(null);
+    try {
+      const res = await api.moveScanToShelf(scanId, targetShelfId, true);
+      const targetInfo = allShelves.find((x) => x.shelf.id === res.to_shelf_id);
+      setSuccessBanner(
+        `Escaneo movido a ${targetInfo ? `${targetInfo.bookcase.name} · ${targetInfo.shelf.label}` : "otra balda"}${res.moved_books_count > 0 ? ` junto con ${res.moved_books_count} libros` : ""}.`
+      );
+      await onBookcasesChanged();
+      if (selectedShelfId != null) {
+        await loadShelfDetails(selectedShelfId);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "No se pudo mover el escaneo.");
+    }
+  };
+
+  const handleBulkMoveShelfBooks = async (bookIds: number[], targetId: number | null) => {
+    setError(null);
+    try {
+      const res = await api.bulkMoveBooks(bookIds, targetId);
+      const targetInfo =
+        targetId != null ? allShelves.find((x) => x.shelf.id === targetId) : null;
+      setSuccessBanner(
+        targetInfo
+          ? `Movidos ${res.moved_count} libros a ${targetInfo.bookcase.name} · ${targetInfo.shelf.label}.`
+          : `${res.moved_count} libros marcados como sin ubicar.`
+      );
+      await onBookcasesChanged();
+      if (selectedShelfId != null) {
+        await loadShelfDetails(selectedShelfId);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "No se pudieron mover los libros.");
+    }
+  };
+
+  const handleBulkDeleteShelfBooks = async (bookIds: number[]) => {
+    setError(null);
+    try {
+      const res = await api.bulkDeleteBooks(bookIds);
+      setSuccessBanner(`Eliminados ${res.deleted_count} libros.`);
+      await onBookcasesChanged();
+      if (selectedShelfId != null) {
+        await loadShelfDetails(selectedShelfId);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "No se pudieron eliminar los libros.");
+    }
   };
 
   // Empty state if user has no shelves yet
@@ -242,6 +311,7 @@ export function ScanPage({
         scan={activeScan}
         shelf={selectedPair.shelf}
         bookcaseName={selectedPair.bookcase.name}
+        bookcases={bookcases}
         onBack={() => setActiveScan(null)}
         onConfirm={handleConfirmScan}
       />
@@ -403,123 +473,20 @@ export function ScanPage({
           </div>
         </div>
 
-        {/* Right column: Recent scans & current books in selected shelf */}
-        <div className="lg:col-span-5 space-y-5">
-          {/* Recent scans */}
-          <div className="rounded-2xl border border-stone-200 bg-white p-5 shadow-xs space-y-3">
-            <div className="flex items-center justify-between">
-              <h3 className="text-sm font-semibold text-stone-900 flex items-center gap-2">
-                <Clock className="h-4 w-4 text-amber-800" />
-                <span>Escaneos recientes de {currentShelf?.label}</span>
-              </h3>
-              {loadingShelfDetails && (
-                <Loader2 className="h-4 w-4 animate-spin text-stone-400" />
-              )}
-            </div>
-
-            {recentScans.length === 0 ? (
-              <p className="text-xs text-stone-500">
-                Todavía no hay escaneos guardados para esta balda.
-              </p>
-            ) : (
-              <div className="space-y-2.5">
-                {recentScans.map((sc) => (
-                  <div
-                    key={sc.id}
-                    className="flex items-center gap-3 rounded-xl border border-stone-200 p-2.5 hover:border-amber-700/40 transition-colors"
-                  >
-                    <img
-                      src={sc.image_url}
-                      alt={`Escaneo ${sc.id}`}
-                      className="h-12 w-16 shrink-0 rounded-lg object-cover border border-stone-200 bg-stone-100"
-                    />
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-1.5">
-                        <span className="text-xs font-semibold text-stone-800">
-                          {sc.candidate_count}{" "}
-                          {sc.candidate_count === 1 ? "libro" : "libros"}
-                        </span>
-                        <span
-                          className={`rounded-full px-1.5 py-0.5 text-[10px] font-medium ${
-                            sc.status === "confirmed"
-                              ? "bg-emerald-100 text-emerald-800"
-                              : sc.status === "error"
-                                ? "bg-red-100 text-red-700"
-                                : "bg-amber-100 text-amber-800"
-                          }`}
-                        >
-                          {sc.status === "confirmed"
-                            ? "Confirmado"
-                            : sc.status === "error"
-                              ? "Error"
-                              : "Pendiente"}
-                        </span>
-                      </div>
-                      <p className="text-[11px] text-stone-500 truncate">
-                        {sc.ai_provider} · {new Date(sc.created_at).toLocaleString("es-ES")}
-                      </p>
-                    </div>
-                    <div className="flex items-center gap-1 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => void handleOpenScan(sc.id)}
-                        className="rounded-lg bg-stone-100 px-2.5 py-1.5 text-xs font-medium text-stone-700 hover:bg-amber-100 hover:text-amber-900 cursor-pointer"
-                      >
-                        Revisar
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void handleDeleteScan(sc.id)}
-                        title="Eliminar escaneo"
-                        className="rounded-lg p-1.5 text-stone-400 hover:bg-red-50 hover:text-red-600 cursor-pointer"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-
-          {/* Current books placed in this shelf */}
-          <div className="rounded-2xl border border-stone-200 bg-white p-5 shadow-xs space-y-3">
-            <h3 className="text-sm font-semibold text-stone-900 flex items-center gap-2">
-              <BookOpen className="h-4 w-4 text-amber-800" />
-              <span>
-                Libros en {currentShelf?.label} ({shelfBooks.length})
-              </span>
-            </h3>
-
-            {shelfBooks.length === 0 ? (
-              <p className="text-xs text-stone-500">
-                Esta balda aún no tiene libros confirmados.
-              </p>
-            ) : (
-              <ol className="space-y-1.5 max-h-80 overflow-y-auto pr-1">
-                {shelfBooks.map((b, idx) => (
-                  <li
-                    key={b.placement_id}
-                    className="flex items-center justify-between gap-2 rounded-lg bg-stone-50 px-3 py-2 text-xs"
-                  >
-                    <div className="min-w-0">
-                      <span className="font-mono text-stone-400 mr-2">{idx + 1}.</span>
-                      <span className="font-medium text-stone-800">{b.title}</span>
-                      {b.authors.length > 0 && (
-                        <span className="text-stone-500"> — {b.authors.join(", ")}</span>
-                      )}
-                    </div>
-                    {b.reading_status === "unread" && (
-                      <span className="shrink-0 rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-medium text-amber-900">
-                        Pendiente
-                      </span>
-                    )}
-                  </li>
-                ))}
-              </ol>
-            )}
-          </div>
-        </div>
+        <ShelfSidebarPanel
+          bookcases={bookcases}
+          allShelves={allShelves}
+          selectedShelfId={selectedShelfId}
+          currentShelf={currentShelf}
+          recentScans={recentScans}
+          shelfBooks={shelfBooks}
+          loadingShelfDetails={loadingShelfDetails}
+          onOpenScan={(id) => void handleOpenScan(id)}
+          onDeleteScan={(id) => void handleDeleteScan(id)}
+          onMoveScan={handleMoveScan}
+          onBulkMoveBooks={handleBulkMoveShelfBooks}
+          onBulkDeleteBooks={handleBulkDeleteShelfBooks}
+        />
       </div>
     </div>
   );

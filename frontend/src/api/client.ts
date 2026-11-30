@@ -150,12 +150,32 @@ export const api = {
       method: "DELETE",
     }),
 
-  confirmScan: (scanId: number, replaceExisting: boolean, books: ConfirmScanBookItem[]) =>
+  confirmScan: (
+    scanId: number,
+    replaceExisting: boolean,
+    books: ConfirmScanBookItem[],
+    targetShelfId?: number
+  ) =>
     request<ConfirmScanResponse>(`/api/scans/${scanId}/confirm`, {
       method: "POST",
       body: JSON.stringify({
         replace_existing: replaceExisting,
+        target_shelf_id: targetShelfId ?? null,
         books,
+      }),
+    }),
+
+  moveScanToShelf: (scanId: number, targetShelfId: number, moveBooks = true) =>
+    request<{
+      scan_id: number;
+      from_shelf_id: number;
+      to_shelf_id: number;
+      moved_books_count: number;
+    }>(`/api/scans/${scanId}/shelf`, {
+      method: "PATCH",
+      body: JSON.stringify({
+        target_shelf_id: targetShelfId,
+        move_books: moveBooks,
       }),
     }),
 
@@ -196,17 +216,38 @@ export const api = {
       method: "DELETE",
     }),
 
+  bulkMoveBooks: (bookIds: number[], targetShelfId: number | null) =>
+    request<{ moved_count: number; target_shelf_id: number | null }>("/api/books/bulk-move", {
+      method: "POST",
+      body: JSON.stringify({
+        book_ids: bookIds,
+        target_shelf_id: targetShelfId,
+      }),
+    }),
+
+  bulkDeleteBooks: (bookIds: number[]) =>
+    request<{ deleted_count: number }>("/api/books/bulk-delete", {
+      method: "POST",
+      body: JSON.stringify({ book_ids: bookIds }),
+    }),
+
   enrichBook: (bookId: number, overwrite = false) =>
     request<EnrichBookResponse>(`/api/books/${bookId}/enrich`, {
       method: "POST",
       body: JSON.stringify({ overwrite }),
     }),
 
-  enrichBooksBatch: (options?: { book_ids?: number[]; only_missing?: boolean; overwrite?: boolean }) =>
+  enrichBooksBatch: (options?: {
+    book_ids?: number[];
+    only_missing?: boolean;
+    only_not_found?: boolean;
+    overwrite?: boolean;
+  }) =>
     request<BatchEnrichResponse>("/api/books/enrich-batch", {
       method: "POST",
       body: JSON.stringify({
         only_missing: true,
+        only_not_found: false,
         overwrite: false,
         ...(options ?? {}),
       }),

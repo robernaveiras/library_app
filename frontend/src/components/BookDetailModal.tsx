@@ -156,16 +156,22 @@ export function BookDetailModal({
     setEnriching(true);
     try {
       const res = await api.enrichBook(book.id, false);
+      const warnSuffix =
+        res.warnings && res.warnings.length > 0 ? ` (${res.warnings.join(" ")})` : "";
       if (!res.matched) {
-        setEnrichMsg("No se encontraron coincidencias en Google Books ni Open Library. Prueba con el botón ISBN.");
+        setEnrichMsg(
+          `No se encontraron coincidencias en Google Books, Open Library ni Apple Books. Prueba con el botón ISBN.${warnSuffix}`
+        );
       } else {
         hydrateFromBook(res.book);
         if (res.updated_fields.length > 0) {
           setEnrichMsg(
-            `Enriquecido desde ${res.source} (${res.updated_fields.length} campos actualizados).`
+            `Enriquecido desde ${res.source} (${res.updated_fields.length} campos actualizados).${warnSuffix}`
           );
         } else {
-          setEnrichMsg("Coincidencia encontrada, pero todos los campos ya estaban completos.");
+          setEnrichMsg(
+            `Coincidencia encontrada, pero todos los campos ya estaban completos.${warnSuffix}`
+          );
         }
         await onSaved();
       }

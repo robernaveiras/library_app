@@ -71,6 +71,7 @@ export function CategoriesPage({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [banner, setBanner] = useState<string | null>(null);
+  const [warningBanner, setWarningBanner] = useState<string | null>(null);
 
   const {
     dataVersion,
@@ -128,6 +129,7 @@ export function CategoriesPage({
 
   const handleCategorize = async (overwrite: boolean) => {
     setBanner(null);
+    setWarningBanner(null);
     setError(null);
     const modelLabel = aiSelection.model || aiSelection.provider;
     const res = await runTask({
@@ -150,6 +152,9 @@ export function CategoriesPage({
       setBanner(
         `Categorización completada con ${res.ai_model}: ${res.updated} libros actualizados, ${res.skipped} omitidos${res.errors > 0 ? `, ${res.errors} sin respuesta` : ""}.`
       );
+      if (res.warnings && res.warnings.length > 0) {
+        setWarningBanner(res.warnings.join(" · "));
+      }
     }
   };
 
@@ -227,6 +232,12 @@ export function CategoriesPage({
         <div className="flex items-center gap-2.5 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900">
           <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
           <span>{banner}</span>
+        </div>
+      )}
+
+      {warningBanner && (
+        <div className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-950">
+          {warningBanner}
         </div>
       )}
 

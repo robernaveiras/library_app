@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import type {
   BookOrientation,
+  Bookcase,
   ConfirmScanBookItem,
   IsbnLookupResult,
   ReadingStatus,
@@ -32,8 +33,13 @@ interface ScanReviewViewProps {
   scan: ShelfScan;
   shelf: Shelf;
   bookcaseName: string;
+  bookcases: Bookcase[];
   onBack: () => void;
-  onConfirm: (replaceExisting: boolean, books: ConfirmScanBookItem[]) => Promise<void>;
+  onConfirm: (
+    replaceExisting: boolean,
+    books: ConfirmScanBookItem[],
+    targetShelfId: number
+  ) => Promise<void>;
 }
 
 function confidenceStyle(confidence: number | null | undefined) {
@@ -69,9 +75,18 @@ export function ScanReviewView({
   scan,
   shelf,
   bookcaseName,
+  bookcases,
   onBack,
   onConfirm,
 }: ScanReviewViewProps) {
+  const [targetShelfId, setTargetShelfId] = useState<number>(shelf.id);
+  const targetPair = useMemo(() => {
+    for (const bc of bookcases) {
+      const s = bc.shelves.find((item) => item.id === targetShelfId);
+      if (s) return { bookcaseName: bc.name, shelf: s };
+    }
+    return { bookcaseName, shelf };
+  }, [bookcases, targetShelfId, bookcaseName, shelf]);
   const [books, setBooks] = useState<EditableBook[]>(() =>
     scan.candidates.map((c, idx) => ({
       localId: `cand-${idx}-${Date.now()}`,
@@ -90,7 +105,7 @@ export function ScanReviewView({
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [showOverlay, setShowOverlay] = useState(true);
-  const [replaceExisting, setReplaceExisting] = useState(true);
+  const [replaceExisting, setReplaceExisting] = useState(() => shelf.book_count === 0);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -245,9 +260,17 @@ export function ScanReviewView({
       });
     }
 
+    if (replaceExisting && targetPair.shelf.book_count > 0) {
+      const ok = window.confirm(
+        `La balda destino (${targetPair.bookcaseName} · ${targetPair.shelf.label}) ya tiene ${targetPair.shelf.book_count} libros. ` +
+          "Al reemplazar, esos libros pasarán a «Sin ubicar» (sin borrar sus fichas ni etiquetas) y se colocarán los nuevos. ¿Continuar?"
+      );
+      if (!ok) return;
+    }
+
     setSubmitting(true);
     try {
-      await onConfirm(replaceExisting, cleaned);
+      await onConfirm(replaceExisting, cleaned, targetShelfId);
     } catch (err) {
       setError(err instanceof Error ? err.message : "No se pudieron guardar los libros.");
     } finally {
@@ -270,11 +293,11 @@ export function ScanReviewView({
           </button>
           <div>
             <h2 className="text-lg font-bold text-stone-900">
-              Revisar escaneo · {bookcaseName} / {shelf.label}
+              Revisar escaneo · {targetPair.bookcaseName} / {targetPair.shelf.label}
             </h2>
             <p className="text-xs text-stone-500">
               Detectado con <strong>{scan.ai_provider}</strong> ({scan.ai_model}) ·{" "}
-              {shelf.width_cm} × {shelf.height_cm} cm
+              {targetPair.shelf.width_cm} × {targetPair.shelf.height_cm} cm
             </p>
           </div>
         </div>
@@ -582,9 +605,37 @@ export function ScanReviewView({
       {/* Confirmation footer bar */}
       <div className="fixed bottom-16 md:bottom-0 inset-x-0 z-20 border-t border-stone-200 bg-white/95 backdrop-blur-md shadow-lg">
         <div className="mx-auto max-w-6xl px-4 py-3 sm:px-6 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="space-y-1">
+          <div className="space-y-1.5">
             {error && <p className="text-xs font-medium text-red-600">{error}</p>}
-            <div className="flex flex-wrap items-center gap-4 text-xs text-stone-700">
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-stone-700">
+              <label className="inline-flex items-center gap-1.5">
+                <span className="font-medium text-stone-600">Balda destino:</span>
+                <select
+                  value={targetShelfId}
+                  onChange={(e) => {
+                    const nextId = Number(e.target.value);
+                    setTargetShelfId(nextId);
+                    const nextShelf = bookcases
+                      .flatMap((bc) => bc.shelves)
+                      .find((s) => s.id === nextId);
+                    if (nextShelf && nextShelf.book_count > 0) {
+                      setReplaceExisting(false);
+                    }
+                  }}
+                  className="rounded-lg border border-stone-300 bg-white px-2 py-1 text-xs font-medium text-stone-900 focus:border-amber-700 focus:outline-none"
+                >
+                  {bookcases.map((bc) => (
+                    <optgroup key={bc.id} label={bc.name}>
+                      {bc.shelves.map((s) => (
+                        <option key={s.id} value={s.id}>
+                          {bc.name} · {s.label} ({s.book_count})
+                        </option>
+                      ))}
+                    </optgroup>
+                  ))}
+                </select>
+              </label>
+
               <label className="inline-flex items-center gap-1.5 cursor-pointer">
                 <input
                   type="radio"
@@ -593,7 +644,9 @@ export function ScanReviewView({
                   onChange={() => setReplaceExisting(true)}
                   className="accent-amber-800"
                 />
-                <span>Reemplazar libros de esta balda ({shelf.book_count} actuales)</span>
+                <span>
+                  Reemplazar balda (desubicar {targetPair.shelf.book_count} actuales)
+                </span>
               </label>
               <label className="inline-flex items-center gap-1.5 cursor-pointer">
                 <input
@@ -603,7 +656,7 @@ export function ScanReviewView({
                   onChange={() => setReplaceExisting(false)}
                   className="accent-amber-800"
                 />
-                <span>Añadir al final (balda en varias fotos)</span>
+                <span>Añadir al final</span>
               </label>
             </div>
           </div>

@@ -304,6 +304,7 @@ export interface EnrichBookResponse {
   matched: boolean;
   source: string | null;
   updated_fields: string[];
+  warnings?: string[];
 }
 
 export interface BatchEnrichResponse {
@@ -312,6 +313,7 @@ export interface BatchEnrichResponse {
   not_found: number;
   skipped: number;
   errors: number;
+  warnings?: string[];
 }
 
 export interface InventoryStats {
@@ -336,7 +338,7 @@ export interface BookListParams {
   genre?: string;
   language?: string;
   tag_id?: number;
-  enrichment?: "all" | "enriched" | "pending" | "not_found" | "missing_metadata";
+  enrichment?: "all" | "enriched" | "pending" | "not_found";
   sort_by?: "location" | "title" | "author" | "year" | "pages" | "created_at";
   sort_dir?: "asc" | "desc";
 }
@@ -393,6 +395,7 @@ export interface AICategorizeResponse {
   skipped: number;
   errors: number;
   genres_summary: Record<string, number>;
+  warnings?: string[];
 }
 
 export type SortField =
