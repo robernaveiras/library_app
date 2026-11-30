@@ -2,8 +2,9 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
+from app.config import settings
 from app.database import get_db
-from app.models import BookPlacement, Bookcase, Shelf
+from app.models import BookPlacement, Bookcase, Shelf, ShelfScan
 from app.schemas.bookcase import (
     BookcaseCreate,
     BookcaseRead,
@@ -13,6 +14,7 @@ from app.schemas.bookcase import (
     ShelfReorderRequest,
     ShelfUpdate,
 )
+from app.services.image_utils import delete_scan_image_file
 
 router = APIRouter(prefix="/api", tags=["bookcases"])
 
@@ -144,8 +146,16 @@ def update_bookcase(
 @router.delete("/bookcases/{bookcase_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_bookcase(bookcase_id: int, db: Session = Depends(get_db)) -> None:
     bookcase = _get_bookcase_or_404(db, bookcase_id)
+    shelf_ids = [s.id for s in bookcase.shelves]
+    image_paths = (
+        db.scalars(select(ShelfScan.image_path).where(ShelfScan.shelf_id.in_(shelf_ids))).all()
+        if shelf_ids
+        else []
+    )
     db.delete(bookcase)
     db.commit()
+    for stored_path in image_paths:
+        delete_scan_image_file(stored_path, settings.scans_dir)
 
 
 @router.post(
@@ -212,6 +222,9 @@ def update_shelf(
 def delete_shelf(shelf_id: int, db: Session = Depends(get_db)) -> None:
     shelf = _get_shelf_or_404(db, shelf_id)
     bookcase_id = shelf.bookcase_id
+    image_paths = db.scalars(
+        select(ShelfScan.image_path).where(ShelfScan.shelf_id == shelf_id)
+    ).all()
     db.delete(shelf)
     db.flush()
 
@@ -224,3 +237,5 @@ def delete_shelf(shelf_id: int, db: Session = Depends(get_db)) -> None:
     for idx, s in enumerate(remaining):
         s.position_index = idx
     db.commit()
+    for stored_path in image_paths:
+        delete_scan_image_file(stored_path, settings.scans_dir)

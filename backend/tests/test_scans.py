@@ -271,3 +271,167 @@ def test_parse_recovers_trailing_commas_and_truncated_json():
         {"title": "Libro 3 cortado", "authors": ["Aut"""
     recovered = parse_detected_books(truncated)
     assert [b.title for b in recovered] == ["Libro 1", "Libro 2"]
+
+
+def test_move_scan_and_confirm_to_different_target_shelf(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "data_dir", str(tmp_path / "data"))
+    monkeypatch.setattr(scans_router, "get_ai_provider", lambda **_kwargs: FakeAIProvider())
+    client = make_test_client(tmp_path)
+
+    bc = client.post(
+        "/api/bookcases",
+        json={"name": "Casa", "initial_shelves": {"count": 2, "width_cm": 80.0, "height_cm": 30.0}},
+    ).json()
+    s1_id = bc["shelves"][0]["id"]
+    s2_id = bc["shelves"][1]["id"]
+
+    # Scan uploaded to shelf 1 by mistake
+    scan = client.post(
+        f"/api/shelves/{s1_id}/scans",
+        files={"file": ("balda.jpg", make_sample_jpeg(), "image/jpeg")},
+    ).json()
+
+    # Confirm into shelf 1 first
+    client.post(
+        f"/api/scans/{scan['id']}/confirm",
+        json={
+            "replace_existing": True,
+            "books": [
+                {"title": "Libro A", "authors": ["Autor A"]},
+                {"title": "Libro B", "authors": ["Autor B"]},
+            ],
+        },
+    )
+    assert len(client.get(f"/api/shelves/{s1_id}/books").json()) == 2
+    assert len(client.get(f"/api/shelves/{s2_id}/books").json()) == 0
+
+    # Move the entire scan + its books to shelf 2
+    moved = client.patch(
+        f"/api/scans/{scan['id']}/shelf",
+        json={"target_shelf_id": s2_id, "move_books": True},
+    )
+    assert moved.status_code == 200
+    assert moved.json()["moved_books_count"] == 2
+    assert len(client.get(f"/api/shelves/{s1_id}/books").json()) == 0
+    s2_books = client.get(f"/api/shelves/{s2_id}/books").json()
+    assert [b["title"] for b in s2_books] == ["Libro A", "Libro B"]
+
+    # Also test confirming directly to a different target_shelf_id
+    scan2 = client.post(
+        f"/api/shelves/{s1_id}/scans",
+        files={"file": ("balda2.jpg", make_sample_jpeg(), "image/jpeg")},
+    ).json()
+    conf2 = client.post(
+        f"/api/scans/{scan2['id']}/confirm",
+        json={
+            "replace_existing": False,
+            "target_shelf_id": s2_id,
+            "books": [{"title": "Libro C", "authors": ["Autor C"]}],
+        },
+    )
+    assert conf2.status_code == 200
+    assert conf2.json()["shelf_id"] == s2_id
+    assert len(client.get(f"/api/shelves/{s2_id}/books").json()) == 3
+
+
+def test_confirm_replace_preserves_books_unplaced_and_shelf_delete_cleans_scan_files(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(settings, "data_dir", str(tmp_path / "data"))
+    monkeypatch.setattr(scans_router, "get_ai_provider", lambda **_kwargs: FakeAIProvider())
+    client = make_test_client(tmp_path)
+
+    bc = client.post(
+        "/api/bookcases",
+        json={"name": "Salón", "initial_shelves": {"count": 2, "width_cm": 80.0, "height_cm": 30.0}},
+    ).json()
+    s1_id = bc["shelves"][0]["id"]
+    s2_id = bc["shelves"][1]["id"]
+
+    # Create an enriched/tagged book on shelf 1
+    existing = client.post(
+        "/api/books",
+        json={"title": "Libro Valioso", "authors": ["Autora"], "shelf_id": s1_id, "genre": "Ensayo"},
+    ).json()
+
+    scan = client.post(
+        f"/api/shelves/{s1_id}/scans",
+        files={"file": ("s1.jpg", make_sample_jpeg(), "image/jpeg")},
+    ).json()
+    # Stored scan JPEG exists inside scans_dir
+    scan_files = list(settings.scans_dir.glob("*.jpg"))
+    assert len(scan_files) == 1
+
+    # Confirming with replace_existing=True unplaces Libro Valioso without deleting its Book record
+    conf = client.post(
+        f"/api/scans/{scan['id']}/confirm",
+        json={
+            "replace_existing": True,
+            "books": [{"title": "Nuevo Libro", "authors": ["Otro Autor"]}],
+        },
+    )
+    assert conf.status_code == 200
+    assert [b["title"] for b in client.get(f"/api/shelves/{s1_id}/books").json()] == ["Nuevo Libro"]
+    preserved = client.get(f"/api/books/{existing['id']}")
+    assert preserved.status_code == 200
+    assert preserved.json()["genre"] == "Ensayo"
+    assert preserved.json()["placement"] is None
+
+    # Deleting shelf 1 removes its scan JPEG from disk
+    assert client.delete(f"/api/shelves/{s1_id}").status_code == 204
+    assert list(settings.scans_dir.glob("*.jpg")) == []
+
+    # Upload scan on shelf 2, then delete entire bookcase -> also removes scan JPEG from disk
+    client.post(
+        f"/api/shelves/{s2_id}/scans",
+        files={"file": ("s2.jpg", make_sample_jpeg(), "image/jpeg")},
+    )
+    assert len(list(settings.scans_dir.glob("*.jpg"))) == 1
+    assert client.delete(f"/api/bookcases/{bc['id']}").status_code == 204
+    assert list(settings.scans_dir.glob("*.jpg")) == []
+
+
+def test_strata_sse_stream_assembles_chunks_and_parses_books():
+    import asyncio
+    import json
+    import httpx
+    from app.services.ai_providers import StrataOpenAIProvider
+
+    sse_lines = [
+        'data: {"choices":[{"delta":{"content":"{\\"books\\":[{\\"title\\":\\"El Aleph\\","}}]}\n',
+        'data: {"choices":[{"delta":{"content":"\\"authors\\":[\\"Borges\\"],\\"confidence\\":0.9}]}"}}]}\n',
+        "data: [DONE]\n",
+    ]
+    sse_payload = "".join(sse_lines).encode("utf-8")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=sse_payload,
+        )
+
+    transport = httpx.MockTransport(handler)
+    provider = StrataOpenAIProvider(
+        base_url="http://strata.local/v1",
+        api_key="test-key",
+        model="gyro-m",
+    )
+
+    async def run():
+        import time
+
+        async with httpx.AsyncClient(transport=transport) as client:
+            status_code, content, err = await provider._stream_once(
+                client=client,
+                url="http://strata.local/v1/chat/completions",
+                headers={"Authorization": "Bearer test-key"},
+                payload={"model": "gyro-m", "messages": []},
+                start=time.perf_counter(),
+            )
+            assert status_code == 200
+            assert err == ""
+            return json.loads(content)
+
+    parsed = asyncio.run(run())
+    assert parsed["books"][0]["title"] == "El Aleph"

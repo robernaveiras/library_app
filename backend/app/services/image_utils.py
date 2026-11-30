@@ -80,3 +80,27 @@ def estimate_dimensions_from_bbox(
     width_mm = round(max(8.0, min(95.0, raw_thickness_mm)), 1)
     height_mm = round(max(135.0, min(shelf_height_cm * 10.0, raw_height_mm)), 1)
     return width_mm, height_mm
+
+
+def resolve_scan_image_path(stored_path: str, scans_dir: Path) -> Optional[Path]:
+    """Resolve a stored scan filename (or legacy absolute path) safely inside scans_dir."""
+    if not stored_path:
+        return None
+    filename = Path(stored_path).name
+    if not filename or filename in (".", ".."):
+        return None
+    scans_root = scans_dir.resolve()
+    candidate = (scans_root / filename).resolve()
+    if not candidate.is_relative_to(scans_root):
+        return None
+    return candidate
+
+
+def delete_scan_image_file(stored_path: str, scans_dir: Path) -> None:
+    """Remove a scan image file from disk if present, ignoring OS errors."""
+    img_path = resolve_scan_image_path(stored_path, scans_dir)
+    if img_path is not None and img_path.is_file():
+        try:
+            img_path.unlink()
+        except OSError:
+            pass

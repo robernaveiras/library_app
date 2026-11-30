@@ -300,6 +300,38 @@ class GeminiProvider(AIProvider):
         self.api_key = api_key.strip()
         self.model = model.strip()
 
+    async def _post_generate_content(self, body: dict[str, Any], op_label: str) -> tuple[str, float]:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent"
+        async with httpx.AsyncClient(timeout=120.0) as client:
+            start = time.perf_counter()
+            try:
+                resp = await client.post(url, params={"key": self.api_key}, json=body)
+            except httpx.HTTPError as exc:
+                msg = _format_httpx_error("Gemini", url, exc, 120.0)
+                logger.warning("[Gemini] %s error tras %.1fs: %s", op_label, time.perf_counter() - start, msg)
+                raise AIProviderError(msg) from exc
+
+        elapsed = time.perf_counter() - start
+        logger.debug(
+            "[Gemini] %s HTTP %s en %.2fs (body_bytes=%d)",
+            op_label,
+            resp.status_code,
+            elapsed,
+            len(resp.content),
+        )
+        if resp.status_code >= 400:
+            logger.warning("[Gemini] %s HTTP %s: %s", op_label, resp.status_code, resp.text[:600])
+            raise AIProviderError(f"Gemini devolvió error {resp.status_code}: {resp.text[:400]}")
+
+        data = resp.json()
+        try:
+            parts = data["candidates"][0]["content"]["parts"]
+            raw_text = "".join(p.get("text", "") for p in parts)
+        except (KeyError, IndexError, TypeError) as exc:
+            logger.warning("[Gemini] %s estructura inesperada: %s", op_label, str(data)[:600])
+            raise AIProviderError(f"Respuesta inesperada de Gemini: {str(data)[:300]}") from exc
+        return raw_text, elapsed
+
     async def analyze_shelf_image(
         self,
         image_bytes: bytes,
@@ -309,7 +341,6 @@ class GeminiProvider(AIProvider):
         mime_type: str = "image/jpeg",
     ) -> ScanAnalysisResult:
         b64_image = base64.b64encode(image_bytes).decode("ascii")
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent"
         body = {
             "systemInstruction": {"parts": [{"text": SHELF_SCAN_SYSTEM_PROMPT}]},
             "contents": [
@@ -335,42 +366,13 @@ class GeminiProvider(AIProvider):
                 "responseMimeType": "application/json",
             },
         }
-
-        async with httpx.AsyncClient(timeout=120.0) as client:
-            start = time.perf_counter()
-            logger.debug(
-                "[Gemini] POST %s (model=%s, image_bytes=%d, shelf=%r)",
-                url,
-                self.model,
-                len(image_bytes),
-                shelf_label,
-            )
-            try:
-                resp = await client.post(url, params={"key": self.api_key}, json=body)
-            except httpx.HTTPError as exc:
-                msg = _format_httpx_error("Gemini", url, exc, 120.0)
-                logger.warning("[Gemini] Error tras %.1fs: %s", time.perf_counter() - start, msg)
-                raise AIProviderError(msg) from exc
-
-        elapsed = time.perf_counter() - start
         logger.debug(
-            "[Gemini] Respuesta HTTP %s en %.2fs (body_bytes=%d)",
-            resp.status_code,
-            elapsed,
-            len(resp.content),
+            "[Gemini] analyze_shelf_image (model=%s, image_bytes=%d, shelf=%r)",
+            self.model,
+            len(image_bytes),
+            shelf_label,
         )
-        if resp.status_code >= 400:
-            logger.warning("[Gemini] Error HTTP %s: %s", resp.status_code, resp.text[:600])
-            raise AIProviderError(f"Gemini devolvió error {resp.status_code}: {resp.text[:400]}")
-
-        data = resp.json()
-        try:
-            parts = data["candidates"][0]["content"]["parts"]
-            raw_text = "".join(p.get("text", "") for p in parts)
-        except (KeyError, IndexError, TypeError) as exc:
-            logger.warning("[Gemini] Estructura inesperada: %s", str(data)[:600])
-            raise AIProviderError(f"Respuesta inesperada de Gemini: {str(data)[:300]}") from exc
-
+        raw_text, elapsed = await self._post_generate_content(body, "analyze_shelf_image")
         logger.debug(
             "[Gemini] raw_text (%d chars): %s",
             len(raw_text),
@@ -391,7 +393,6 @@ class GeminiProvider(AIProvider):
         )
 
     async def complete_json(self, system_prompt: str, user_prompt: str) -> Any:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent"
         body = {
             "systemInstruction": {"parts": [{"text": system_prompt}]},
             "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
@@ -400,33 +401,12 @@ class GeminiProvider(AIProvider):
                 "responseMimeType": "application/json",
             },
         }
-        async with httpx.AsyncClient(timeout=120.0) as client:
-            start = time.perf_counter()
-            logger.debug(
-                "[Gemini] complete_json model=%s prompt_chars=%d",
-                self.model,
-                len(user_prompt),
-            )
-            try:
-                resp = await client.post(url, params={"key": self.api_key}, json=body)
-            except httpx.HTTPError as exc:
-                msg = _format_httpx_error("Gemini", url, exc, 120.0)
-                logger.warning("[Gemini] complete_json error: %s", msg)
-                raise AIProviderError(msg) from exc
-
-        elapsed = time.perf_counter() - start
-        logger.debug("[Gemini] complete_json HTTP %s en %.2fs", resp.status_code, elapsed)
-        if resp.status_code >= 400:
-            logger.warning("[Gemini] complete_json HTTP %s: %s", resp.status_code, resp.text[:600])
-            raise AIProviderError(f"Gemini devolvió error {resp.status_code}: {resp.text[:400]}")
-
-        data = resp.json()
-        try:
-            parts = data["candidates"][0]["content"]["parts"]
-            raw_text = "".join(p.get("text", "") for p in parts)
-        except (KeyError, IndexError, TypeError) as exc:
-            raise AIProviderError(f"Respuesta inesperada de Gemini: {str(data)[:300]}") from exc
-
+        logger.debug(
+            "[Gemini] complete_json model=%s prompt_chars=%d",
+            self.model,
+            len(user_prompt),
+        )
+        raw_text, _elapsed = await self._post_generate_content(body, "complete_json")
         logger.debug(
             "[Gemini] complete_json raw (%d chars): %s",
             len(raw_text),

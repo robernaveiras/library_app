@@ -63,7 +63,20 @@ class ConfirmScanBookItem(BaseModel):
 
 class ConfirmScanRequest(BaseModel):
     replace_existing: bool = True
+    target_shelf_id: Optional[int] = None
     books: list[ConfirmScanBookItem] = Field(default_factory=list)
+
+
+class MoveScanShelfRequest(BaseModel):
+    target_shelf_id: int
+    move_books: bool = True
+
+
+class MoveScanShelfResponse(BaseModel):
+    scan_id: int
+    from_shelf_id: int
+    to_shelf_id: int
+    moved_books_count: int
 
 
 class ShelfBookRead(BaseModel):

@@ -1,6 +1,5 @@
 import json
 import logging
-from pathlib import Path
 from typing import Optional
 from uuid import uuid4
 
@@ -11,19 +10,26 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
 from app.config import settings
-from app.database import get_db
+from app.database import get_db, renormalize_shelf_placements
 from app.models import Book, BookPlacement, Shelf, ShelfScan
 from app.schemas.scan import (
     ConfirmScanRequest,
     ConfirmScanResponse,
     DetectedBookCandidate,
     IsbnLookupResult,
+    MoveScanShelfRequest,
+    MoveScanShelfResponse,
     ShelfBookRead,
     ShelfScanRead,
     ShelfScanSummary,
 )
 from app.services.ai_providers import AIProviderError, get_ai_provider
-from app.services.image_utils import estimate_dimensions_from_bbox, process_and_save_scan_image
+from app.services.image_utils import (
+    delete_scan_image_file,
+    estimate_dimensions_from_bbox,
+    process_and_save_scan_image,
+    resolve_scan_image_path,
+)
 from app.services.isbn_lookup import lookup_isbn
 
 router = APIRouter(prefix="/api", tags=["scans"])
@@ -156,7 +162,7 @@ async def create_shelf_scan(
 
     scan = ShelfScan(
         shelf_id=shelf.id,
-        image_path=str(dest_path),
+        image_path=filename,
         ai_provider=ai.provider_id,
         ai_model=ai.model,
         status="pending",
@@ -233,8 +239,8 @@ def get_scan(scan_id: int, db: Session = Depends(get_db)) -> ShelfScanRead:
 @router.get("/scans/{scan_id}/image")
 def get_scan_image(scan_id: int, db: Session = Depends(get_db)):
     scan = _get_scan_or_404(db, scan_id)
-    img_path = Path(scan.image_path)
-    if not img_path.is_file():
+    img_path = resolve_scan_image_path(scan.image_path, settings.scans_dir)
+    if img_path is None or not img_path.is_file():
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Imagen del escaneo no encontrada")
     return FileResponse(img_path, media_type="image/jpeg")
 
@@ -242,14 +248,64 @@ def get_scan_image(scan_id: int, db: Session = Depends(get_db)):
 @router.delete("/scans/{scan_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_scan(scan_id: int, db: Session = Depends(get_db)) -> None:
     scan = _get_scan_or_404(db, scan_id)
-    img_path = Path(scan.image_path)
+    stored_path = scan.image_path
     db.delete(scan)
     db.commit()
-    if img_path.is_file():
-        try:
-            img_path.unlink()
-        except OSError:
-            pass
+    delete_scan_image_file(stored_path, settings.scans_dir)
+
+
+@router.patch("/scans/{scan_id}/shelf", response_model=MoveScanShelfResponse)
+def move_scan_to_shelf(
+    scan_id: int,
+    payload: MoveScanShelfRequest,
+    db: Session = Depends(get_db),
+) -> MoveScanShelfResponse:
+    scan = _get_scan_or_404(db, scan_id)
+    target_shelf = _get_shelf_or_404(db, payload.target_shelf_id)
+    from_shelf_id = scan.shelf_id
+
+    if from_shelf_id == target_shelf.id:
+        return MoveScanShelfResponse(
+            scan_id=scan.id,
+            from_shelf_id=from_shelf_id,
+            to_shelf_id=target_shelf.id,
+            moved_books_count=0,
+        )
+
+    scan.shelf_id = target_shelf.id
+    moved_count = 0
+
+    if payload.move_books:
+        placements_to_move = db.scalars(
+            select(BookPlacement)
+            .where(BookPlacement.scan_id == scan.id)
+            .order_by(BookPlacement.position_index, BookPlacement.id)
+        ).all()
+
+        if placements_to_move:
+            affected_source_shelves = {p.shelf_id for p in placements_to_move}
+            next_pos = len(
+                db.scalars(
+                    select(BookPlacement).where(BookPlacement.shelf_id == target_shelf.id)
+                ).all()
+            )
+            for offset, placement in enumerate(placements_to_move):
+                placement.shelf_id = target_shelf.id
+                placement.position_index = next_pos + offset
+                moved_count += 1
+            db.flush()
+
+            for old_sid in affected_source_shelves:
+                if old_sid != target_shelf.id:
+                    renormalize_shelf_placements(db, old_sid)
+
+    db.commit()
+    return MoveScanShelfResponse(
+        scan_id=scan.id,
+        from_shelf_id=from_shelf_id,
+        to_shelf_id=target_shelf.id,
+        moved_books_count=moved_count,
+    )
 
 
 @router.post("/scans/{scan_id}/confirm", response_model=ConfirmScanResponse)
@@ -257,7 +313,10 @@ def confirm_scan(
     scan_id: int, payload: ConfirmScanRequest, db: Session = Depends(get_db)
 ) -> ConfirmScanResponse:
     scan = _get_scan_or_404(db, scan_id)
-    shelf = _get_shelf_or_404(db, scan.shelf_id)
+    effective_shelf_id = payload.target_shelf_id or scan.shelf_id
+    shelf = _get_shelf_or_404(db, effective_shelf_id)
+    if scan.shelf_id != shelf.id:
+        scan.shelf_id = shelf.id
 
     existing_placements = db.scalars(
         select(BookPlacement)
@@ -268,12 +327,9 @@ def confirm_scan(
 
     start_index = 0
     if payload.replace_existing:
-        # Remove previous books currently placed on this shelf so re-scanning stays clean
+        # Unplace previous books on this shelf while preserving their Book records, metadata & tags
         for placement in existing_placements:
-            book = placement.book
             db.delete(placement)
-            if book is not None:
-                db.delete(book)
         db.flush()
     else:
         start_index = len(existing_placements)
