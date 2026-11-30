@@ -28,7 +28,7 @@ from app.schemas.tag import (
     TagUpdate,
 )
 from app.services.ai_providers import AIProviderError, get_ai_provider
-from app.services.categorizer import categorize_books_batch, evaluate_tag_rule_batch
+from app.services.categorizer import _chunked, categorize_books_chunk, evaluate_tag_rule_batch
 
 router = APIRouter(prefix="/api", tags=["tags"])
 
@@ -328,57 +328,79 @@ async def categorize_books_with_ai(
             genres_summary=dict(Counter(b.genre for b in all_books if b.genre)),
         )
 
-    book_payloads = [_book_to_ai_payload(b) for b in targets]
-    try:
-        results = await categorize_books_batch(
-            ai=ai,
-            book_payloads=book_payloads,
-            existing_genres=existing_genres,
-        )
-    except AIProviderError as exc:
-        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+    known_genres = list(existing_genres)
+    known_lower = {g.lower() for g in known_genres}
+    book_chunks = _chunked(targets, 25)
 
     updated = 0
     errors = 0
-    for book in targets:
-        res = results.get(book.id)
-        if not res:
-            errors += 1
-            continue
+    processed = 0
+    warnings: list[str] = []
 
-        changed = False
-        if res.genre and (payload.overwrite or not book.genre):
-            if book.genre != res.genre:
-                book.genre = res.genre
-                changed = True
-        if res.subgenre and (payload.overwrite or not book.subgenre):
-            if book.subgenre != res.subgenre:
-                book.subgenre = res.subgenre
-                changed = True
-        if res.series_name and (payload.overwrite or not book.series_name):
-            if book.series_name != res.series_name:
-                book.series_name = res.series_name
-                changed = True
-        if res.series_index is not None and (payload.overwrite or book.series_index is None):
-            if book.series_index != res.series_index:
-                book.series_index = res.series_index
-                changed = True
+    for chunk_idx, chunk_books in enumerate(book_chunks):
+        chunk_payloads = [_book_to_ai_payload(b) for b in chunk_books]
+        try:
+            chunk_results = await categorize_books_chunk(
+                ai=ai,
+                chunk=chunk_payloads,
+                existing_genres=known_genres,
+            )
+        except AIProviderError as exc:
+            if processed == 0:
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)
+                ) from exc
+            remaining_count = sum(len(c) for c in book_chunks[chunk_idx:])
+            errors += remaining_count
+            warnings.append(
+                f"Se guardaron {updated} libros antes de que fallara el lote {chunk_idx + 1}/{len(book_chunks)}: {exc}"
+            )
+            break
 
-        if res.extra_attributes:
-            current_extra = _load_extra_attributes(book)
-            merged_extra = {**current_extra}
-            for k, v in res.extra_attributes.items():
-                if payload.overwrite or k not in merged_extra or not merged_extra[k]:
-                    merged_extra[k] = v
-            new_json = json.dumps(merged_extra, ensure_ascii=False)
-            if new_json != book.extra_attributes_json:
-                book.extra_attributes_json = new_json
-                changed = True
+        for book in chunk_books:
+            processed += 1
+            res = chunk_results.get(book.id)
+            if not res:
+                errors += 1
+                continue
 
-        if changed:
-            updated += 1
+            changed = False
+            if res.genre and (payload.overwrite or not book.genre):
+                if book.genre != res.genre:
+                    book.genre = res.genre
+                    changed = True
+                if res.genre.lower() not in known_lower:
+                    known_genres.append(res.genre)
+                    known_lower.add(res.genre.lower())
+            if res.subgenre and (payload.overwrite or not book.subgenre):
+                if book.subgenre != res.subgenre:
+                    book.subgenre = res.subgenre
+                    changed = True
+            if res.series_name and (payload.overwrite or not book.series_name):
+                if book.series_name != res.series_name:
+                    book.series_name = res.series_name
+                    changed = True
+            if res.series_index is not None and (payload.overwrite or book.series_index is None):
+                if book.series_index != res.series_index:
+                    book.series_index = res.series_index
+                    changed = True
 
-    db.commit()
+            if res.extra_attributes:
+                current_extra = _load_extra_attributes(book)
+                merged_extra = {**current_extra}
+                for k, v in res.extra_attributes.items():
+                    if payload.overwrite or k not in merged_extra or not merged_extra[k]:
+                        merged_extra[k] = v
+                new_json = json.dumps(merged_extra, ensure_ascii=False)
+                if new_json != book.extra_attributes_json:
+                    book.extra_attributes_json = new_json
+                    changed = True
+
+            if changed:
+                updated += 1
+
+        # Persist each completed chunk immediately so mid-batch failures don't lose work
+        db.commit()
 
     refreshed_books = db.scalars(select(Book)).all()
     genres_counter = Counter(b.genre for b in refreshed_books if b.genre)
@@ -386,9 +408,10 @@ async def categorize_books_with_ai(
     return AICategorizeResponse(
         ai_provider=ai.provider_id,
         ai_model=ai.model,
-        processed=len(targets),
+        processed=processed,
         updated=updated,
         skipped=skipped,
         errors=errors,
         genres_summary=dict(sorted(genres_counter.items(), key=lambda kv: (-kv[1], kv[0]))),
+        warnings=warnings,
     )

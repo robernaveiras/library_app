@@ -265,3 +265,108 @@ def test_organization_balanced_and_per_bookcase_modes(tmp_path):
     assert len(salon_shelves[0]["books"]) == 0  # Balda 1 stayed empty
     assert [b["title"] for b in salon_shelves[1]["books"]] == ["S-Alfa", "S-Beta", "S-Gamma", "S-Zeta"]
     assert s2_a != s2_b
+
+
+def test_organization_edge_cases_pinned_empty_unplaced_apply_deleted_shelf_and_null_ai(
+    tmp_path, monkeypatch
+):
+    class NullNumericOrgAI(AIProvider):
+        provider_id = "gemini"
+        model = "gemini-2.5-flash"
+
+        async def analyze_shelf_image(self, *args, **kwargs) -> ScanAnalysisResult:
+            raise NotImplementedError
+
+        async def complete_json(self, system_prompt: str, user_prompt: str):
+            return {
+                "suggestions": [
+                    {
+                        "name": "Con nulos",
+                        "summary": "Prueba",
+                        "why_easy_to_find": "Rápido",
+                        "pros": ["Simple"],
+                        "criteria": {
+                            "name": "Con nulos",
+                            "free_space_percent": None,
+                            "height_clearance_mm": None,
+                            "sort_rules": [{"field": "title", "direction": "asc"}],
+                        },
+                    }
+                ]
+            }
+
+    monkeypatch.setattr(org_router, "get_ai_provider", lambda **_kwargs: NullNumericOrgAI())
+    client = make_test_client(tmp_path)
+
+    bc = client.post(
+        "/api/bookcases",
+        json={"name": "Salón"},
+    ).json()
+    s_short = client.post(
+        f"/api/bookcases/{bc['id']}/shelves",
+        json={"label": "Balda 1", "width_cm": 50.0, "height_cm": 24.0},
+    ).json()
+    s_empty_pinned = client.post(
+        f"/api/bookcases/{bc['id']}/shelves",
+        json={"label": "Balda 2", "width_cm": 50.0, "height_cm": 24.0},
+    ).json()
+
+    # 1. Create books: 1 unread, 1 read, and 1 too-tall book (350mm > 240mm) placed on s_short
+    b_unread = client.post(
+        "/api/books",
+        json={"title": "Pendiente", "reading_status": "unread", "width_mm": 25.0, "height_mm": 200.0, "shelf_id": s_short["id"]},
+    ).json()
+    b_read = client.post(
+        "/api/books",
+        json={"title": "Leído", "reading_status": "read", "width_mm": 25.0, "height_mm": 200.0, "shelf_id": s_short["id"]},
+    ).json()
+    b_giant = client.post(
+        "/api/books",
+        json={"title": "Atlas Gigante", "reading_status": "read", "width_mm": 30.0, "height_mm": 350.0, "shelf_id": s_short["id"]},
+    ).json()
+
+    # 2. AI suggestion with null numeric fields must not 500
+    sugg = client.post("/api/organization/suggest", json={"provider": "gemini"})
+    assert sugg.status_code == 200
+    assert sugg.json()["suggestions"][0]["criteria"]["free_space_percent"] == 10.0
+
+    # 3. Dedicated section pinned to empty shelf with only_occupied_shelves=True still uses pinned shelf!
+    criteria = {
+        "name": "Pendientes en Balda 2",
+        "pack_mode": "balanced",
+        "only_occupied_shelves": True,
+        "dedicated_sections": [
+            {
+                "label": "Pendientes",
+                "match_type": "reading_status",
+                "match_value": "unread",
+                "target_shelf_id": s_empty_pinned["id"],
+            }
+        ],
+        "sort_rules": [{"field": "title", "direction": "asc"}],
+    }
+    plan = client.post("/api/organization/plans", json={"criteria": criteria}).json()
+    after_by_sid = {s["shelf_id"]: s["books"] for s in plan["preview"]["after_bookcases"][0]["shelves"]}
+    assert [b["book_id"] for b in after_by_sid[s_empty_pinned["id"]]] == [b_unread["id"]]
+    assert [u["book_id"] for u in plan["preview"]["unplaced_books"]] == [b_giant["id"]]
+
+    # Add a brand new book to s_short AFTER saving the plan -> apply_plan must keep contiguous unique positions
+    b_extra = client.post(
+        "/api/books",
+        json={"title": "Recién llegado", "width_mm": 20.0, "height_mm": 200.0, "shelf_id": s_short["id"]},
+    ).json()
+
+    applied = client.post(f"/api/organization/plans/{plan['id']}/apply")
+    assert applied.status_code == 200
+    # Giant unplaced book was unplaced cleanly
+    assert client.get(f"/api/books/{b_giant['id']}").json()["placement"] is None
+    # Remaining books on s_short have unique contiguous positions 0, 1 (planned book first, extra after)
+    s_short_books = client.get(f"/api/shelves/{s_short['id']}/books").json()
+    assert [b["book_id"] for b in s_short_books] == [b_read["id"], b_extra["id"]]
+    assert [b["position_index"] for b in s_short_books] == [0, 1]
+
+    # 4. Deleting a shelf referenced by a saved plan makes apply return 409 Conflict
+    plan2 = client.post("/api/organization/plans", json={"criteria": criteria}).json()
+    assert client.delete(f"/api/shelves/{s_empty_pinned['id']}").status_code == 204
+    conflict = client.post(f"/api/organization/plans/{plan2['id']}/apply")
+    assert conflict.status_code == 409

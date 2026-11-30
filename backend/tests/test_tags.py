@@ -142,3 +142,48 @@ def test_tags_crud_manual_assign_and_ai_rule_evaluation(tmp_path, monkeypatch):
     # Delete tag cascades cleanly
     assert client.delete(f"/api/tags/{tag['id']}").status_code == 204
     assert client.get(f"/api/books/{b2['id']}").json()["tags"] == []
+
+
+def test_categorize_ai_persists_partial_progress_and_propagates_genres(tmp_path, monkeypatch):
+    from app.services.ai_providers import AIProviderError
+
+    seen_prompts: list[str] = []
+
+    class PartialFailAI(AIProvider):
+        provider_id = "gemini"
+        model = "gemini-2.5-flash"
+
+        async def analyze_shelf_image(self, *args, **kwargs) -> ScanAnalysisResult:
+            raise NotImplementedError
+
+        async def complete_json(self, system_prompt: str, user_prompt: str):
+            seen_prompts.append(user_prompt)
+            if len(seen_prompts) == 1:
+                return {
+                    "books": [
+                        {"book_id": i, "genre": "Fantasía épica", "subgenre": "Alta fantasía"}
+                        for i in range(1, 26)
+                    ]
+                }
+            raise AIProviderError("Gemini 503 overloaded")
+
+    monkeypatch.setattr(tags_router, "get_ai_provider", lambda **_kwargs: PartialFailAI())
+    client = make_test_client(tmp_path)
+
+    # Create 27 books -> 2 chunks (25 + 2); chunk 2 fails
+    for i in range(1, 28):
+        client.post("/api/books", json={"title": f"Libro {i}", "authors": ["Autor"]})
+
+    res = client.post("/api/books/categorize-ai", json={"provider": "gemini", "only_missing": True})
+    assert res.status_code == 200
+    body = res.json()
+    # Chunk 1 (25 books) was committed and NOT lost!
+    assert body["updated"] == 25
+    assert body["errors"] == 2
+    assert len(body["warnings"]) == 1
+    assert "503" in body["warnings"][0]
+    # Second chunk prompt received the genre discovered in chunk 1
+    assert len(seen_prompts) == 2
+    assert "Fantasía épica" in seen_prompts[1]
+    assert client.get("/api/books/1").json()["genre"] == "Fantasía épica"
+    assert client.get("/api/books/27").json()["genre"] is None

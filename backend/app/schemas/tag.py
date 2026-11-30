@@ -82,3 +82,4 @@ class AICategorizeResponse(BaseModel):
     skipped: int
     errors: int
     genres_summary: dict[str, int] = Field(default_factory=dict)
+    warnings: list[str] = Field(default_factory=list)

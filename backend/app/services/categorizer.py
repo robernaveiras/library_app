@@ -51,8 +51,66 @@ class TagEvalMatch:
     reason: Optional[str] = None
 
 
-def _chunked(items: list[dict[str, Any]], size: int) -> list[list[dict[str, Any]]]:
+def _chunked(items: list[Any], size: int) -> list[list[Any]]:
     return [items[i : i + size] for i in range(0, len(items), size)]
+
+
+async def categorize_books_chunk(
+    ai: AIProvider,
+    chunk: list[dict[str, Any]],
+    existing_genres: list[str],
+) -> dict[int, CategorizedBookResult]:
+    """Categorize a single batch of books using the given AI provider."""
+    results: dict[int, CategorizedBookResult] = {}
+    user_prompt = (
+        f"Géneros existentes en la biblioteca (reutilízalos cuando encajen): "
+        f"{json.dumps(existing_genres, ensure_ascii=False)}\n\n"
+        f"Libros a categorizar:\n{json.dumps(chunk, ensure_ascii=False)}"
+    )
+    data = await ai.complete_json(CATEGORIZE_SYSTEM_PROMPT, user_prompt)
+    raw_list = data.get("books") if isinstance(data, dict) else data
+    if not isinstance(raw_list, list):
+        return results
+
+    for item in raw_list:
+        if not isinstance(item, dict) or "book_id" not in item:
+            continue
+        try:
+            bid = int(item["book_id"])
+        except (TypeError, ValueError):
+            continue
+
+        genre = str(item.get("genre") or "").strip()[:100] or None
+        subgenre = str(item.get("subgenre") or "").strip()[:100] or None
+        series_name = str(item.get("series_name") or "").strip()[:200] or None
+
+        series_index: Optional[float] = None
+        raw_idx = item.get("series_index")
+        if raw_idx is not None and raw_idx != "":
+            try:
+                series_index = float(raw_idx)
+            except (TypeError, ValueError):
+                series_index = None
+
+        extra: dict[str, Any] = {}
+        if isinstance(item.get("is_fiction"), bool):
+            extra["is_fiction"] = item["is_fiction"]
+        author_gender = str(item.get("author_gender") or "").strip().lower()
+        if author_gender in ("mujer", "hombre", "mixto", "desconocido"):
+            extra["author_gender"] = author_gender
+        author_region = str(item.get("author_region") or "").strip()[:80]
+        if author_region:
+            extra["author_region"] = author_region
+
+        results[bid] = CategorizedBookResult(
+            book_id=bid,
+            genre=genre,
+            subgenre=subgenre,
+            series_name=series_name,
+            series_index=series_index,
+            extra_attributes=extra,
+        )
+    return results
 
 
 async def categorize_books_batch(
@@ -63,56 +121,16 @@ async def categorize_books_batch(
 ) -> dict[int, CategorizedBookResult]:
     """Normalize genre, subgenre, series, and extensible attributes for a list of books."""
     results: dict[int, CategorizedBookResult] = {}
+    known_genres = list(existing_genres)
+    known_lower = {g.lower() for g in known_genres}
 
     for chunk in _chunked(book_payloads, batch_size):
-        user_prompt = (
-            f"Géneros existentes en la biblioteca (reutilízalos cuando encajen): "
-            f"{json.dumps(existing_genres, ensure_ascii=False)}\n\n"
-            f"Libros a categorizar:\n{json.dumps(chunk, ensure_ascii=False)}"
-        )
-        data = await ai.complete_json(CATEGORIZE_SYSTEM_PROMPT, user_prompt)
-        raw_list = data.get("books") if isinstance(data, dict) else data
-        if not isinstance(raw_list, list):
-            continue
-
-        for item in raw_list:
-            if not isinstance(item, dict) or "book_id" not in item:
-                continue
-            try:
-                bid = int(item["book_id"])
-            except (TypeError, ValueError):
-                continue
-
-            genre = str(item.get("genre") or "").strip()[:100] or None
-            subgenre = str(item.get("subgenre") or "").strip()[:100] or None
-            series_name = str(item.get("series_name") or "").strip()[:200] or None
-
-            series_index: Optional[float] = None
-            raw_idx = item.get("series_index")
-            if raw_idx is not None and raw_idx != "":
-                try:
-                    series_index = float(raw_idx)
-                except (TypeError, ValueError):
-                    series_index = None
-
-            extra: dict[str, Any] = {}
-            if isinstance(item.get("is_fiction"), bool):
-                extra["is_fiction"] = item["is_fiction"]
-            author_gender = str(item.get("author_gender") or "").strip().lower()
-            if author_gender in ("mujer", "hombre", "mixto", "desconocido"):
-                extra["author_gender"] = author_gender
-            author_region = str(item.get("author_region") or "").strip()[:80]
-            if author_region:
-                extra["author_region"] = author_region
-
-            results[bid] = CategorizedBookResult(
-                book_id=bid,
-                genre=genre,
-                subgenre=subgenre,
-                series_name=series_name,
-                series_index=series_index,
-                extra_attributes=extra,
-            )
+        chunk_res = await categorize_books_chunk(ai=ai, chunk=chunk, existing_genres=known_genres)
+        results.update(chunk_res)
+        for item in chunk_res.values():
+            if item.genre and item.genre.lower() not in known_lower:
+                known_genres.append(item.genre)
+                known_lower.add(item.genre.lower())
 
     return results
 

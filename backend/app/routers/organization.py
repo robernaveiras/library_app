@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
-from app.database import get_db
+from app.database import get_db, renormalize_shelf_placements
 from app.models import Book, BookPlacement, BookTag, Bookcase, OrganizationPlan, Shelf, Tag
 from app.schemas.organization import (
     AISuggestRequest,
@@ -261,18 +261,38 @@ def apply_plan(plan_id: int, db: Session = Depends(get_db)) -> PlanDetailRead:
         )
 
     valid_shelf_ids = set(db.scalars(select(Shelf.id)).all())
+    missing_shelf_ids = {rec.shelf_id for rec in target_records} - valid_shelf_ids
+    if missing_shelf_ids:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Alguna balda de este plan fue eliminada. Recalcula la distribución antes de aplicarla.",
+        )
+
     existing_books = {
         b.id: b
         for b in db.scalars(select(Book).options(selectinload(Book.placement))).all()
     }
 
+    planned_book_ids = {rec.book_id for rec in target_records}
+    target_shelf_ids = {rec.shelf_id for rec in target_records}
+    affected_shelf_ids: set[int] = set(target_shelf_ids)
+
+    # Push any books added to target shelves after the plan was saved behind planned slots
+    untouched_offset = len(target_records) + 1000
+    for book in existing_books.values():
+        if (
+            book.placement is not None
+            and book.placement.shelf_id in target_shelf_ids
+            and book.id not in planned_book_ids
+        ):
+            book.placement.position_index += untouched_offset
+
     for rec in target_records:
-        if rec.shelf_id not in valid_shelf_ids:
-            continue
         book = existing_books.get(rec.book_id)
         if not book:
             continue
         if book.placement is not None:
+            affected_shelf_ids.add(book.placement.shelf_id)
             book.placement.shelf_id = rec.shelf_id
             book.placement.position_index = rec.position_index
         else:
@@ -285,6 +305,19 @@ def apply_plan(plan_id: int, db: Session = Depends(get_db)) -> PlanDetailRead:
                     row_depth=1,
                 )
             )
+
+    # Unplace books that did not fit in this plan so they don't collide on their old shelves
+    for unplaced_item in detail.preview.unplaced_books:
+        if unplaced_item.book_id in planned_book_ids:
+            continue
+        book = existing_books.get(unplaced_item.book_id)
+        if book is not None and book.placement is not None:
+            affected_shelf_ids.add(book.placement.shelf_id)
+            db.delete(book.placement)
+
+    db.flush()
+    for sid in affected_shelf_ids:
+        renormalize_shelf_placements(db, sid)
 
     # Mark all steps done & plan applied
     steps = [MoveStep.model_validate(s) for s in json.loads(plan.move_steps_json or "[]")]

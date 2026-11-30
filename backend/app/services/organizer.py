@@ -107,6 +107,15 @@ def _palette_color_for(label: str) -> str:
     return SECTION_PALETTE[digest[0] % len(SECTION_PALETTE)]
 
 
+def _safe_float(value: Any, default: float) -> float:
+    if value is None:
+        return default
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
 @dataclass
 class BookFact:
     book_id: int
@@ -491,12 +500,21 @@ def _pack_group_into_bins(
                     if cursor < len(candidate_bins)
                     else 0.0
                 )
-                search_start = cursor + 1 if cur_progress >= 0.55 else cursor
+                block_rejected_by_height = cursor < len(candidate_bins) and any(
+                    not candidate_bins[cursor].can_fit_height(b) for b in block
+                )
+                search_start = cursor + 1 if cur_progress >= 0.55 or block_rejected_by_height else cursor
                 for idx in range(search_start, len(candidate_bins)):
                     if candidate_bins[idx].can_fit_block(block, use_soft_target=balanced):
                         for b in block:
                             candidate_bins[idx].add_book(b)
-                        cursor = idx
+                        if not block_rejected_by_height or idx == cursor:
+                            cursor = idx
+                        elif idx != cursor:
+                            warnings.append(
+                                f"Bloque «{block[0].title}» ({len(block)} libros) se ubicó en "
+                                f"{candidate_bins[idx].full_label} ({candidate_bins[idx].height_cm:.1f} cm) por altura."
+                            )
                         placed_whole_block = True
                         break
 
@@ -774,10 +792,22 @@ def compute_organization_preview(
         b.placement.shelf_id for b in books if b.placement is not None
     }
 
+    pinned_shelf_ids = {
+        sec.target_shelf_id
+        for sec in criteria.dedicated_sections
+        if sec.target_shelf_id is not None
+    }
+    pinned_bookcase_ids = {
+        sec.target_bookcase_id
+        for sec in criteria.dedicated_sections
+        if sec.target_bookcase_id is not None
+    }
+
     active_shelf_ids: set[int] = set()
     for bc in active_bookcases:
         for s in sorted(bc.shelves, key=lambda x: x.position_index):
-            if criteria.only_occupied_shelves and s.id not in occupied_shelf_ids:
+            is_pinned = s.id in pinned_shelf_ids or bc.id in pinned_bookcase_ids
+            if criteria.only_occupied_shelves and s.id not in occupied_shelf_ids and not is_pinned:
                 continue
             active_shelf_ids.add(s.id)
             eff_w = s.width_cm * 10.0 * (1.0 - criteria.free_space_percent / 100.0)
@@ -867,6 +897,14 @@ def compute_organization_preview(
     use_balanced = criteria.pack_mode in ("balanced", "per_bookcase")
 
     if criteria.pack_mode == "per_bookcase":
+        if any(
+            sec.target_shelf_id is not None or sec.target_bookcase_id is not None
+            for sec in criteria.dedicated_sections
+        ):
+            warnings.append(
+                "En modo «Por estantería» los destinos fijos de secciones dedicadas se ignoran "
+                "porque los libros no se mueven entre estanterías."
+            )
         # Reorder each bookcase's books independently inside that bookcase's own shelves
         bins_by_bc: dict[int, list[ShelfBin]] = defaultdict(list)
         for sb in bins:
@@ -949,6 +987,12 @@ def compute_organization_preview(
                 target_bins = [sb for sb in bins if sb.shelf_id == sec.target_shelf_id]
             else:
                 target_bins = [sb for sb in bins if sb.bookcase_id == sec.target_bookcase_id]
+            if not target_bins and sorted_bucket and bins:
+                warnings.append(
+                    f"La sección «{sec.label}» apuntaba a una balda fuera de las estanterías "
+                    "seleccionadas; se recolocó en las baldas activas."
+                )
+                target_bins = bins
             _pack_group_into_bins(
                 sorted_bucket, target_bins, bins, criteria, warnings, unplaced, balanced=use_balanced
             )
@@ -1200,8 +1244,8 @@ async def suggest_organization_with_ai(
             description=str(raw_crit.get("description") or item.get("summary") or "")[:1000] or None,
             dedicated_sections=sanitized_sections,
             sort_rules=sanitized_rules,
-            free_space_percent=max(0.0, min(50.0, float(raw_crit.get("free_space_percent", 10.0)))),
-            height_clearance_mm=max(0.0, min(50.0, float(raw_crit.get("height_clearance_mm", 10.0)))),
+            free_space_percent=max(0.0, min(50.0, _safe_float(raw_crit.get("free_space_percent"), 10.0))),
+            height_clearance_mm=max(0.0, min(50.0, _safe_float(raw_crit.get("height_clearance_mm"), 10.0))),
             keep_series_together=bool(raw_crit.get("keep_series_together", True)),
             keep_author_together=bool(raw_crit.get("keep_author_together", True)),
             include_unplaced_books=bool(raw_crit.get("include_unplaced_books", True)),
